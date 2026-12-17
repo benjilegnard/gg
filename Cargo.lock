@@ -1189,6 +1189,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "futures-util",
  "keyring",
  "ratatui",
  "reqwest",

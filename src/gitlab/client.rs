@@ -1,9 +1,14 @@
 //! Low level GitLab REST v4 client: authentication, errors, pagination.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use futures_util::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use reqwest::{Response, StatusCode, Url, header::HeaderMap};
 use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
 
 use crate::auth::Token;
 
@@ -11,6 +16,8 @@ const USER_AGENT: &str = concat!("gg/", env!("CARGO_PKG_VERSION"));
 const PER_PAGE: &str = "100";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum number of requests in flight per client (all listings together).
+const MAX_IN_FLIGHT: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitlabError {
@@ -41,6 +48,19 @@ pub struct Client {
     /// `<host>/api/v4`, without trailing slash.
     base: Url,
     token: Token,
+    /// Limits requests in flight, shared by clones.
+    in_flight: Arc<Semaphore>,
+}
+
+/// One page of a list, with its pagination headers.
+struct Page<T> {
+    items: Vec<T>,
+    /// `x-next-page` (offset pagination).
+    next_page: Option<u32>,
+    /// `x-total-pages`, omitted by GitLab above 10,000 results.
+    total_pages: Option<u32>,
+    /// `Link: rel="next"` target (keyset pagination).
+    next_link: Option<String>,
 }
 
 impl Client {
@@ -67,7 +87,12 @@ impl Client {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()?;
-        Ok(Client { http, base, token })
+        Ok(Client {
+            http,
+            base,
+            token,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+        })
     }
 
     /// API URL for the given path segments. Each segment is percent-encoded,
@@ -82,13 +107,16 @@ impl Client {
 
     /// GET a single JSON resource.
     pub async fn get<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
+        let _permit = self.permit().await;
         Ok(self.send(url).await?.json().await?)
     }
 
-    /// GET every page of a JSON list.
+    /// GET every page of a JSON list, in order.
     ///
-    /// Follows `x-next-page` (offset pagination), or the `Link: rel="next"`
-    /// header (keyset pagination) when `x-next-page` is absent.
+    /// Offset pagination: when GitLab gives `x-total-pages`, pages 2..N are
+    /// fetched concurrently. Without it (above 10,000 results), pages are
+    /// fetched in concurrent batches until one has no `x-next-page`.
+    /// Keyset pagination (`Link: rel="next"` only) is sequential.
     pub async fn get_paged<T: DeserializeOwned>(
         &self,
         mut url: Url,
@@ -96,34 +124,115 @@ impl Client {
     ) -> Result<Vec<T>> {
         url.query_pairs_mut()
             .extend_pairs(query)
-            .append_pair("per_page", PER_PAGE)
-            .append_pair("page", "1");
+            .append_pair("per_page", PER_PAGE);
 
-        let mut items = Vec::new();
-        let mut pages = 0;
-        loop {
-            let response = self.send(url.clone()).await?;
-            let next = next_page_url(response.headers(), &url, &self.base)?;
-            items.extend(response.json::<Vec<T>>().await?);
-            pages += 1;
-            match next {
-                Some(next) if next != url => url = next,
-                Some(next) => {
-                    return Err(GitlabError::InvalidNextLink {
-                        link: next.to_string(),
-                    });
-                }
-                None => {
-                    tracing::debug!(
-                        path = url.path(),
-                        pages,
-                        items = items.len(),
-                        "list fetched"
-                    );
-                    return Ok(items);
+        let first = self.get_page::<T>(with_page(&url, 1)).await?;
+        let mut items = first.items;
+        let mut pages = 1;
+        let mode;
+
+        match (first.next_page, first.total_pages, first.next_link) {
+            (Some(_), Some(total), _) => {
+                mode = "offset, concurrent";
+                let rest: Vec<Page<T>> = stream::iter(2..=total)
+                    .map(|n| self.get_page(with_page(&url, n)))
+                    .buffered(MAX_IN_FLIGHT)
+                    .try_collect()
+                    .await?;
+                pages += rest.len();
+                items.extend(rest.into_iter().flat_map(|page| page.items));
+            }
+            (Some(mut next), None, _) => {
+                mode = "offset, batches";
+                loop {
+                    let batch = try_join_all(
+                        (next..next.saturating_add(MAX_IN_FLIGHT as u32))
+                            .map(|n| self.get_page::<T>(with_page(&url, n))),
+                    )
+                    .await?;
+                    pages += batch.len();
+                    let mut last = false;
+                    for page in batch {
+                        // Pages after the last one are empty: ignore them.
+                        if !last {
+                            last = page.next_page.is_none();
+                            items.extend(page.items);
+                        }
+                    }
+                    if last {
+                        break;
+                    }
+                    next = next.saturating_add(MAX_IN_FLIGHT as u32);
                 }
             }
+            (None, _, Some(mut link)) => {
+                mode = "keyset, sequential";
+                let mut current = with_page(&url, 1);
+                loop {
+                    let next = self.checked_link(&link)?;
+                    if next == current {
+                        return Err(GitlabError::InvalidNextLink { link });
+                    }
+                    let page = self.get_page::<T>(next.clone()).await?;
+                    pages += 1;
+                    items.extend(page.items);
+                    current = next;
+                    match page.next_link {
+                        Some(next_link) => link = next_link,
+                        None => break,
+                    }
+                }
+            }
+            (None, _, None) => mode = "single page",
         }
+
+        tracing::debug!(
+            path = url.path(),
+            mode,
+            pages,
+            items = items.len(),
+            "list fetched"
+        );
+        Ok(items)
+    }
+
+    async fn get_page<T: DeserializeOwned>(&self, url: Url) -> Result<Page<T>> {
+        let _permit = self.permit().await;
+        let response = self.send(url).await?;
+        let headers = response.headers();
+        let number = |name| header_value(headers, name).and_then(|v| v.parse().ok());
+        let next_page = number("x-next-page");
+        let total_pages = number("x-total-pages");
+        let next_link = header_value(headers, "link")
+            .and_then(next_link)
+            .map(str::to_string);
+        Ok(Page {
+            items: response.json().await?,
+            next_page,
+            total_pages,
+            next_link,
+        })
+    }
+
+    /// Parse a `Link` target, refusing other origins: the token must never be
+    /// sent elsewhere.
+    fn checked_link(&self, link: &str) -> Result<Url> {
+        let invalid = || GitlabError::InvalidNextLink {
+            link: link.to_string(),
+        };
+        let url = Url::parse(link).map_err(|_| invalid())?;
+        if url.origin() != self.base.origin() {
+            return Err(invalid());
+        }
+        Ok(url)
+    }
+
+    /// Wait for a request slot. Held until the response body is read.
+    async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.in_flight
+            .acquire()
+            .await
+            .expect("semaphore is never closed")
     }
 
     async fn send(&self, url: Url) -> Result<Response> {
@@ -186,42 +295,28 @@ fn error_message(body: &str) -> String {
     }
 }
 
-/// URL of the next page, if any.
-fn next_page_url(headers: &HeaderMap, current: &Url, base: &Url) -> Result<Option<Url>> {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
+/// Non-empty, trimmed header value.
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
 
-    if let Some(page) = header("x-next-page") {
-        let mut next = current.clone();
-        let pairs: Vec<(String, String)> = current
-            .query_pairs()
-            .filter(|(k, _)| k != "page")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        next.query_pairs_mut()
-            .clear()
-            .extend_pairs(pairs)
-            .append_pair("page", page);
-        return Ok(Some(next));
-    }
-
-    let Some(link) = header("link").and_then(next_link) else {
-        return Ok(None);
-    };
-    let invalid = || GitlabError::InvalidNextLink {
-        link: link.to_string(),
-    };
-    let next = Url::parse(link).map_err(|_| invalid())?;
-    // Never send the token to another origin.
-    if next.origin() != base.origin() {
-        return Err(invalid());
-    }
-    Ok(Some(next))
+/// `url` with its `page` query parameter set to `page`.
+fn with_page(url: &Url, page: u32) -> Url {
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "page")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut url = url.clone();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(pairs)
+        .append_pair("page", &page.to_string());
+    url
 }
 
 /// Target of the `rel="next"` entry of a `Link` header.
@@ -368,36 +463,108 @@ mod tests {
         assert_eq!(item, Item { id: 7 });
     }
 
-    #[tokio::test]
-    async fn follows_offset_pagination() {
-        let server = MockServer::start().await;
+    /// A list page response with pagination headers.
+    fn page(ids: &[u64], next: Option<u32>, total: Option<u32>) -> ResponseTemplate {
+        let items: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        let mut response = ResponseTemplate::new(200)
+            .insert_header(
+                "x-next-page",
+                next.map(|n| n.to_string()).unwrap_or_default().as_str(),
+            )
+            .set_body_json(items);
+        if let Some(total) = total {
+            response = response.insert_header("x-total-pages", total.to_string().as_str());
+        }
+        response
+    }
+
+    async fn mount_page(server: &MockServer, n: u32, response: ResponseTemplate) {
         Mock::given(path("/api/v4/items"))
-            .and(query_param("page", "1"))
+            .and(query_param("page", n.to_string().as_str()))
             .and(query_param("per_page", "100"))
             .and(query_param("foo", "bar"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("x-next-page", "2")
-                    .set_body_json(serde_json::json!([{"id": 1}, {"id": 2}])),
-            )
-            .mount(&server)
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
             .await;
-        Mock::given(path("/api/v4/items"))
-            .and(query_param("page", "2"))
-            .and(query_param("foo", "bar"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("x-next-page", "")
-                    .set_body_json(serde_json::json!([{"id": 3}])),
-            )
-            .mount(&server)
-            .await;
-        let client = client(&server);
+    }
+
+    async fn fetch_ids(client: &Client) -> Vec<u64> {
         let items: Vec<Item> = client
             .get_paged(client.url(&["items"]), &[("foo", "bar")])
             .await
             .unwrap();
-        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
+        items.iter().map(|i| i.id).collect()
+    }
+
+    #[tokio::test]
+    async fn single_page() {
+        let server = MockServer::start().await;
+        mount_page(&server, 1, page(&[1, 2], None, Some(1))).await;
+        assert_eq!(fetch_ids(&client(&server)).await, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn offset_pages_are_fetched_concurrently_in_order() {
+        let server = MockServer::start().await;
+        let delay = Duration::from_millis(600);
+        mount_page(&server, 1, page(&[1, 2], Some(2), Some(4))).await;
+        // Slowest first: the result order must still follow the page order.
+        mount_page(&server, 2, page(&[3], Some(3), Some(4)).set_delay(delay)).await;
+        mount_page(
+            &server,
+            3,
+            page(&[4], Some(4), Some(4)).set_delay(delay / 2),
+        )
+        .await;
+        mount_page(&server, 4, page(&[5], None, Some(4))).await;
+
+        let start = Instant::now();
+        assert_eq!(fetch_ids(&client(&server)).await, [1, 2, 3, 4, 5]);
+        // Concurrent: about 600 ms. Sequential: 900 ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(850),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_pages_without_totals_are_fetched_in_batches() {
+        let server = MockServer::start().await;
+        mount_page(&server, 1, page(&[1], Some(2), None)).await;
+        mount_page(&server, 2, page(&[2], Some(3), None)).await;
+        mount_page(&server, 3, page(&[3], None, None)).await;
+        // Pages after the last one: empty, like GitLab.
+        Mock::given(path("/api/v4/items"))
+            .respond_with(page(&[], None, None))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        assert_eq!(fetch_ids(&client(&server)).await, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn requests_in_flight_are_limited() {
+        let server = MockServer::start().await;
+        let delay = Duration::from_millis(200);
+        let total = 1 + 2 * MAX_IN_FLIGHT as u32;
+        for n in 1..=total {
+            let next = (n < total).then_some(n + 1);
+            mount_page(
+                &server,
+                n,
+                page(&[n.into()], next, Some(total)).set_delay(delay),
+            )
+            .await;
+        }
+        let start = Instant::now();
+        let ids = fetch_ids(&client(&server)).await;
+        assert_eq!(ids, (1..=u64::from(total)).collect::<Vec<_>>());
+        // First page, then 2 full rounds of MAX_IN_FLIGHT pages.
+        let elapsed = start.elapsed();
+        assert!(elapsed >= delay * 3, "{elapsed:?}");
+        assert!(elapsed < delay * 6, "{elapsed:?}");
     }
 
     #[tokio::test]
