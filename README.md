@@ -70,7 +70,7 @@ gg change --branch chore/bump-node-22 \
 - Pipeline status of the main branch per repo
 - Open MR counts, archived repos skipped by default
 - Detects renamed / moved / deleted projects
-- Token from `GITLAB_TOKEN`, system keyring or `glab` config (never stored in `.ggconfig.toml`)
+- Token from `GITLAB_TOKEN` or system keyring (never stored in `.ggconfig.toml`)
 - API response caching, rate-limit aware
 
 ### Other
@@ -83,6 +83,12 @@ gg change --branch chore/bump-node-22 \
 
 ## Installation
 
+Requires Rust 1.89 or later.
+
+```bash
+cargo install gitlab-groups   # installs the `gg` binary
+```
+
 ## Configuration
 
 ```toml
@@ -90,7 +96,7 @@ gg change --branch chore/bump-node-22 \
 [gitlab]
 # gitlab instance
 host = "https://gitlab.example.com"
-# token: read from GITLAB_TOKEN env, system keyring, or glab config
+# token: read from GITLAB_TOKEN env or system keyring
 
 # root group to checkout
 group = "/groupA/groupB"

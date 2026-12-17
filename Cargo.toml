@@ -2,13 +2,15 @@
 name = "gitlab-groups"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 
 description = "CLI/TUI to manage a local checkout of GitLab group trees"
-license = "MIT"          # or "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/benjilegnard/gg"
 readme = "README.md"
 keywords = ["gitlab", "git", "tui", "cli", "monorepo"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = [".github", "CLAUDE.md", "ROADMAP.md"]
 
 [[bin]]
 name = "gg"

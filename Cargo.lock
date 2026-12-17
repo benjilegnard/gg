@@ -444,7 +444,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gg"
+name = "gitlab-groups"
 version = "0.1.0"
 dependencies = [
  "ratatui",
