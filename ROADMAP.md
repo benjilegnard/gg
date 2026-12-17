@@ -10,7 +10,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] CLI skeleton with `clap` (subcommands, global flags: `--jobs`, `--output`, filters)
 - [x] Config loading (`gg.toml` / `.gg.toml`, searched upward from cwd, then `~/.config/gg/config.toml`)
 - [x] GitLab auth: `GITLAB_TOKEN` env → system keyring (`gg auth login|logout|status`)
-- [ ] GitLab API client (`gitlab` crate or `reqwest` + `serde`), paginated group/subgroup/project listing
+- [x] GitLab API client (`reqwest` + `serde`, async with `tokio`), paginated group/subgroup/project listing
 - [ ] Local repo discovery: walk folder tree, map to gitlab projects
 - [ ] Error handling (`anyhow` / `thiserror`), logging (`tracing`)
 

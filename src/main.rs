@@ -2,7 +2,7 @@ mod auth;
 mod cli;
 mod config;
 // Listing endpoints are used by `gg checkout` (next roadmap items).
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod gitlab;
 mod tui;
 

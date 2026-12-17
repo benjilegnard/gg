@@ -46,8 +46,11 @@ pub struct Token {
 }
 
 impl Token {
-    // Used by the GitLab API client (next roadmap item).
-    #[allow(dead_code)]
+    #[cfg(test)]
+    pub fn new(secret: String, source: TokenSource) -> Self {
+        Token { secret, source }
+    }
+
     pub fn secret(&self) -> &str {
         &self.secret
     }
