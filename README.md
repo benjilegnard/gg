@@ -70,7 +70,7 @@ gg change --branch chore/bump-node-22 \
 - Pipeline status of the main branch per repo
 - Open MR counts, archived repos skipped by default
 - Detects renamed / moved / deleted projects
-- Token from `GITLAB_TOKEN` or system keyring (never stored in `.ggconfig.toml`)
+- Token from `GITLAB_TOKEN` or system keyring (never stored in config)
 - API response caching, rate-limit aware
 
 ### Other
@@ -91,8 +91,10 @@ cargo install gitlab-groups   # installs the `gg` binary
 
 ## Configuration
 
+The workspace config is `gg.toml` (or `.gg.toml` if you prefer it hidden), at the root of the folder tree. `gg` searches for it upward from the current directory, then falls back to `~/.config/gg/config.toml`. Use `--config <path>` to point to another file.
+
 ```toml
-#.ggconfig.toml
+# gg.toml
 [gitlab]
 # gitlab instance
 host = "https://gitlab.example.com"

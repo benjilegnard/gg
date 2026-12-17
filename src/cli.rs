@@ -1,5 +1,7 @@
 //! Command line definition.
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Manage a local folder tree of checked-out GitLab groups.
@@ -20,6 +22,10 @@ pub struct Cli {
 /// Flags shared by every subcommand.
 #[derive(Debug, Args)]
 pub struct GlobalArgs {
+    /// Config file (default: gg.toml or .gg.toml searched upward from cwd, then ~/.config/gg/config.toml)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
     /// Maximum number of repositories processed in parallel (default: from config)
     #[arg(short, long, global = true, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub jobs: Option<u16>,
@@ -166,6 +172,7 @@ mod tests {
         assert!(cli.command.is_none());
         assert_eq!(cli.global.output, OutputFormat::Text);
         assert_eq!(cli.global.jobs, None);
+        assert_eq!(cli.global.config, None);
     }
 
     #[test]

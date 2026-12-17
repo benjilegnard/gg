@@ -1,0 +1,292 @@
+//! Configuration loading.
+//!
+//! The workspace config is `gg.toml` (or `.gg.toml`), searched upward from the
+//! current directory. If none is found, the global config is used:
+//! `$XDG_CONFIG_HOME/gg/config.toml` (or `~/.config/gg/config.toml`).
+//! An explicit path (`--config`) skips the search.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+
+/// Workspace config file names, by priority (when both exist in the same folder).
+pub const WORKSPACE_FILE_NAMES: [&str; 2] = ["gg.toml", ".gg.toml"];
+
+/// Config file name in the global config directory.
+pub const GLOBAL_FILE_NAME: &str = "config.toml";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error(
+        "no gg.toml or .gg.toml found in {} or its parents{}",
+        start.display(),
+        global.as_ref().map(|g| format!(", and no {}", g.display())).unwrap_or_default()
+    )]
+    NotFound {
+        start: PathBuf,
+        global: Option<PathBuf>,
+    },
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid config {}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("invalid config {}: {message}", path.display())]
+    Invalid { path: PathBuf, message: String },
+}
+
+/// Content of a config file.
+///
+/// Unknown keys are ignored, so a config written for a newer version still loads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Config {
+    pub gitlab: GitlabConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitlabConfig {
+    /// GitLab instance URL, without trailing slash (e.g. `https://gitlab.example.com`).
+    pub host: String,
+    /// Full path of the root group, without leading / trailing slashes (e.g. `groupA/groupB`).
+    pub group: String,
+}
+
+/// A config together with the file it was read from.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub path: PathBuf,
+    pub config: Config,
+}
+
+impl Config {
+    /// Parse and normalize a config file content. `path` is only used in errors.
+    pub fn parse(content: &str, path: &Path) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(content).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+        config.normalize();
+        config.validate(path)?;
+        Ok(config)
+    }
+
+    fn normalize(&mut self) {
+        let gitlab = &mut self.gitlab;
+        gitlab.host = gitlab.host.trim().trim_end_matches('/').to_string();
+        gitlab.group = gitlab.group.trim().trim_matches('/').to_string();
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), ConfigError> {
+        let invalid = |message: &str| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            message: message.to_string(),
+        };
+        let gitlab = &self.gitlab;
+        if !(gitlab.host.starts_with("https://") || gitlab.host.starts_with("http://")) {
+            return Err(invalid("gitlab.host must start with https:// or http://"));
+        }
+        if gitlab
+            .host
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.is_empty())
+        {
+            return Err(invalid("gitlab.host has no hostname"));
+        }
+        if gitlab.group.is_empty() {
+            return Err(invalid("gitlab.group must not be empty"));
+        }
+        if gitlab.group.split('/').any(str::is_empty) {
+            return Err(invalid("gitlab.group must not contain empty segments"));
+        }
+        Ok(())
+    }
+}
+
+/// Load the config from `explicit` if given, otherwise search for it.
+pub fn load(explicit: Option<&Path>) -> Result<LoadedConfig, ConfigError> {
+    let path = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let cwd = std::env::current_dir().map_err(|source| ConfigError::Read {
+                path: PathBuf::from("."),
+                source,
+            })?;
+            let global = global_config_file();
+            find(&cwd, global.as_deref()).ok_or(ConfigError::NotFound { start: cwd, global })?
+        }
+    };
+    load_file(&path)
+}
+
+/// Read and parse a config file.
+pub fn load_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    let content = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let config = Config::parse(&content, path)?;
+    Ok(LoadedConfig {
+        path: path.to_path_buf(),
+        config,
+    })
+}
+
+/// Find a workspace config in `start` or its ancestors, then fall back to `global_file`.
+pub fn find(start: &Path, global_file: Option<&Path>) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .flat_map(|dir| WORKSPACE_FILE_NAMES.map(|name| dir.join(name)))
+        .chain(global_file.map(Path::to_path_buf))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `$XDG_CONFIG_HOME/gg/config.toml`, or `~/.config/gg/config.toml`.
+fn global_config_file() -> Option<PathBuf> {
+    let non_empty = |var| std::env::var_os(var).filter(|v| !v.is_empty());
+    non_empty("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|dir| dir.join("gg").join(GLOBAL_FILE_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const VALID: &str = r#"
+        [gitlab]
+        host = "https://gitlab.example.com/"
+        group = "/groupA/groupB/"
+    "#;
+
+    fn parse(content: &str) -> Result<Config, ConfigError> {
+        Config::parse(content, Path::new("test.toml"))
+    }
+
+    fn write_config(dir: &Path) -> PathBuf {
+        write_config_named(dir, WORKSPACE_FILE_NAMES[0])
+    }
+
+    fn write_config_named(dir: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, VALID).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_and_normalizes() {
+        let config = parse(VALID).unwrap();
+        assert_eq!(config.gitlab.host, "https://gitlab.example.com");
+        assert_eq!(config.gitlab.group, "groupA/groupB");
+    }
+
+    #[test]
+    fn ignores_unknown_keys() {
+        let content = format!("{VALID}\nmain_branch = \"develop\"\n[run]\njobs = 16\n");
+        assert!(parse(&content).is_ok());
+    }
+
+    #[test]
+    fn missing_field_is_a_parse_error() {
+        let err = parse("[gitlab]\nhost = \"https://gitlab.com\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+        assert!(err.to_string().contains("group"), "{err}");
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        for (host, group) in [
+            ("gitlab.com", "a"),
+            ("https://", "a"),
+            ("https://gitlab.com", "/"),
+            ("https://gitlab.com", "a//b"),
+        ] {
+            let content = format!("[gitlab]\nhost = \"{host}\"\ngroup = \"{group}\"\n");
+            let err = parse(&content).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid { .. }),
+                "{host} {group}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_config_in_parent() {
+        let tmp = TempDir::new().unwrap();
+        let expected = write_config(tmp.path());
+        let nested = tmp.path().join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(find(&nested, None), Some(expected));
+    }
+
+    #[test]
+    fn nearest_config_wins() {
+        let tmp = TempDir::new().unwrap();
+        write_config(tmp.path());
+        let expected = write_config(&tmp.path().join("a"));
+        let nested = tmp.path().join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(find(&nested, None), Some(expected));
+    }
+
+    #[test]
+    fn falls_back_to_global_file() {
+        let tmp = TempDir::new().unwrap();
+        let start = tmp.path().join("workspace");
+        fs::create_dir_all(&start).unwrap();
+        let global = write_config_named(&tmp.path().join("gg"), GLOBAL_FILE_NAME);
+        // The tempdir parents may hold a config on the test machine: only check when they don't.
+        if find(&start, None).is_none() {
+            assert_eq!(find(&start, Some(&global)), Some(global));
+        }
+    }
+
+    #[test]
+    fn global_file_name_is_not_a_workspace_config() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = write_config_named(tmp.path(), GLOBAL_FILE_NAME);
+        let global = write_config_named(&tmp.path().join("gg"), GLOBAL_FILE_NAME);
+        assert_ne!(find(tmp.path(), Some(&global)), Some(workspace));
+    }
+
+    #[test]
+    fn finds_hidden_workspace_config() {
+        let tmp = TempDir::new().unwrap();
+        let expected = write_config_named(tmp.path(), ".gg.toml");
+        assert_eq!(find(tmp.path(), None), Some(expected));
+    }
+
+    #[test]
+    fn visible_config_wins_over_hidden_one() {
+        let tmp = TempDir::new().unwrap();
+        write_config_named(tmp.path(), ".gg.toml");
+        let expected = write_config_named(tmp.path(), "gg.toml");
+        assert_eq!(find(tmp.path(), None), Some(expected));
+    }
+
+    #[test]
+    fn load_file_reports_missing_file() {
+        let tmp = TempDir::new().unwrap();
+        let err = load_file(&tmp.path().join("nope.toml")).unwrap_err();
+        assert!(matches!(err, ConfigError::Read { .. }), "{err}");
+    }
+
+    #[test]
+    fn load_file_reads_config() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_config(tmp.path());
+        let loaded = load_file(&path).unwrap();
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.config.gitlab.group, "groupA/groupB");
+    }
+}

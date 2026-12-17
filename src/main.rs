@@ -1,4 +1,5 @@
 mod cli;
+mod config;
 mod tui;
 
 use std::process::ExitCode;
@@ -19,7 +20,21 @@ fn main() -> ExitCode {
             }
         },
         Some(command) => {
-            eprintln!("gg: `{}` is not implemented yet", command.name());
+            let loaded = match config::load(cli.global.config.as_deref()) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    eprintln!("gg: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let gitlab = &loaded.config.gitlab;
+            eprintln!(
+                "gg: `{}` is not implemented yet (config {}: {}/{})",
+                command.name(),
+                loaded.path.display(),
+                gitlab.host,
+                gitlab.group,
+            );
             ExitCode::FAILURE
         }
     }

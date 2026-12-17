@@ -8,7 +8,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 
 - [x] Rust project, ratatui dependency
 - [x] CLI skeleton with `clap` (subcommands, global flags: `--jobs`, `--output`, filters)
-- [ ] Config loading (`.ggconfig.toml`, searched upward from cwd, then `~/.config/gg/`)
+- [x] Config loading (`gg.toml` / `.gg.toml`, searched upward from cwd, then `~/.config/gg/config.toml`)
 - [ ] GitLab auth: `GITLAB_TOKEN` env → system keyring
 - [ ] GitLab API client (`gitlab` crate or `reqwest` + `serde`), paginated group/subgroup/project listing
 - [ ] Local repo discovery: walk folder tree, map to gitlab projects
