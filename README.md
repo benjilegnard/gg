@@ -2,15 +2,84 @@
 
 A cli / tui to manage locally checked-out folder tree of gitlab groups
 
-Features
+Built for managing **a lot** of repositories at once: mass updates, bulk merge requests, and an overview of everything.
+
+See [ROADMAP.md](ROADMAP.md) for implementation status.
+
+## Features
+
+### Commands
 
 ```bash
-gg checkout # initial recursive download
-gg sync # syncronize gitlab groups with folder hierarchy
-gg pull # fetch and pull main branch
-gg run --command="" # run a process in every folder (should have --filter)
-gg # (or gg ui) launch tui by default
+gg                    # (or gg ui) launch tui by default
+gg checkout           # initial recursive clone of the root group
+gg sync               # synchronize gitlab groups with folder hierarchy (new / moved / renamed / deleted repos)
+gg pull               # fetch and fast-forward pull main branch (skips dirty / diverged repos)
+gg status             # compact table: branch, ahead/behind, dirty, last commit, pipeline
+gg run --command=""   # run a process in every repo
+gg change ...         # branch → change → commit → push → open MR, across many repos
+gg mr                 # track / rebase / merge / close MRs of a change campaign
+gg grep <pattern>     # search across all repos, grouped by repo
+gg report --command=""# collect one value per repo into a table / csv / json
+gg cd <name>          # fuzzy-jump to a repo (shell function)
+gg open <name>        # open repo in gitlab
 ```
+
+### Parallel & robust
+
+- Parallel execution with a concurrency limit (`--jobs 16`)
+- Never stops on a single failure: end-of-run summary (`142 ok, 3 failed, 5 skipped`), `--fail-fast` opt-in
+- Per-repo timeouts, retries on network errors
+- Last run results are persisted: `gg run --only-failed` to retry
+- Per-repo logs, `--output json` for scripting
+
+### Filtering & targeting
+
+Every command accepts filters:
+
+```bash
+--filter "backend/**"        # group path glob
+--name "^api-"               # repo name regex
+--topic deps                 # gitlab topics
+--dirty / --behind / --not-cloned / --on-branch=feat/x   # git state
+--has-file package.json      # repo content
+--contains "lodash@4"        # grep-based selection
+--set frontend               # named filter set from config
+```
+
+In the TUI, multi-select repos with `space` and apply an action to the selection.
+
+### Mass changes & merge request campaigns
+
+```bash
+gg change --branch chore/bump-node-22 \
+          --command "sed -i 's/node:20/node:22/' Dockerfile" \
+          --commit "chore: bump node to 22" \
+          --mr --mr-title "Bump node to 22" --mr-labels deps --assign @me \
+          --dry-run
+```
+
+- `--dry-run` shows the aggregated diff before anything is committed
+- Repos where the command produced no changes are skipped (no empty MRs)
+- Idempotent: re-running updates the existing branch / MR
+- `--worktree` runs commands in a temporary git worktree, leaving your working copies untouched
+- Campaign view: every MR of a change with pipeline status, approvals, merged state; bulk rebase / merge-when-green / close
+
+### GitLab integration
+
+- Pipeline status of the main branch per repo
+- Open MR counts, archived repos skipped by default
+- Detects renamed / moved / deleted projects
+- Token from `GITLAB_TOKEN`, system keyring or `glab` config (never stored in `.ggconfig.toml`)
+- API response caching, rate-limit aware
+
+### Other
+
+- Shallow / partial clones (`--depth`, `--filter=blob:none`) for fast initial checkout
+- Hooks: post-clone / post-pull commands (e.g. `npm ci`)
+- Recipes: named reusable changes
+- Multiple root groups / instances (workspaces)
+- Cleanup: prune merged / gone branches, remove local repos no longer on gitlab
 
 ## Installation
 
@@ -20,11 +89,29 @@ gg # (or gg ui) launch tui by default
 #.ggconfig.toml
 [gitlab]
 # gitlab instance
-host=https//gitlab
+host = "https://gitlab.example.com"
+# token: read from GITLAB_TOKEN env, system keyring, or glab config
 
 # root group to checkout
-group=/groupA/groupB
-main_branch=develop
+group = "/groupA/groupB"
+main_branch = "develop"
+
+[clone]
+protocol = "ssh"          # or "https"
+depth = 0                 # 0 = full clone
+include_archived = false
+
+[run]
+jobs = 16                 # parallelism
+timeout = "5m"            # per-repo timeout
+
+# named filter sets: gg run --set frontend
+[sets.frontend]
+filter = "frontend/**"
+has_file = "package.json"
+
+[hooks]
+post_clone = "npm ci"
 ```
 
 ## UI
