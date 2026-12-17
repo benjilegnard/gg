@@ -185,3 +185,20 @@ Built with [ratatui](https://ratatui.rs).
 Legend: `●` cloned, `○` not cloned, `✓` clean & up to date, `↓n` behind, `↑n` ahead, `✚n` local changes.
 
 
+
+## Alternatives
+
+Tools that cover part of what `gg` does:
+
+| Tool | What it does | Difference with `gg` |
+|---|---|---|
+| [gitlabber](https://github.com/ezbz/gitlabber) | Clones / pulls a whole GitLab group tree into matching folders (Python) | Closest match for checkout / pull; no status overview, bulk run, mass changes or TUI |
+| [ghorg](https://github.com/gabrie30/ghorg) | Clones all repos of a GitHub org or GitLab group (Go) | Focused on cloning / updating; multi-forge |
+| [glab](https://gitlab.com/gitlab-org/cli) | Official GitLab CLI, can clone all repos of a group (`glab repo clone -g <group>`) | One repo / one MR at a time for everything else; `gg` has no dependency on it |
+| [multi-gitter](https://github.com/lindell/multi-gitter) | Runs a script on many repos and opens PRs / MRs (GitHub, GitLab, Gitea, Bitbucket) | Close to `gg change` + `gg mr`, but works on remote repos, not on your local tree |
+| [mani](https://github.com/alajmo/mani) | Runs commands / tasks across repos listed in a YAML file | Repo list is maintained by hand, no GitLab integration |
+| [gita](https://github.com/nosarthur/gita) | Status overview and commands across many local repos (Python) | No GitLab discovery / clone |
+| [myrepos](https://myrepos.branchable.com/) (`mr`) | Runs VCS commands across registered repos | Generic, repo list maintained by hand |
+| [ghq](https://github.com/x-motemen/ghq) | Clones repos into a `host/owner/repo` tree | One repo at a time, no group sync |
+
+`gg` combines these for GitLab: the folder tree follows the group hierarchy, and the same tool does checkout, sync, status, bulk run, mass changes and MR campaigns, with a TUI on top.
