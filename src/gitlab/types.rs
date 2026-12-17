@@ -1,16 +1,16 @@
 //! GitLab API response types. Only the fields `gg` uses are declared, unknown
 //! fields are ignored.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: u64,
     pub username: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub id: u64,
     pub name: String,
@@ -21,7 +21,7 @@ pub struct Group {
     pub web_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: u64,
     pub name: String,
@@ -54,7 +54,7 @@ impl Project {
 }
 
 /// A root group with all its descendant groups and projects.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupTree {
     pub root: Group,
     /// All descendant groups (not only direct children), unordered.

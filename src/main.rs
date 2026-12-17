@@ -1,4 +1,5 @@
 mod auth;
+mod cache;
 mod cli;
 mod config;
 // Some endpoints and fields are used by later roadmap items (checkout, sync).
@@ -20,7 +21,7 @@ use clap::Parser;
 
 use cli::{AuthCommand, Cli, Command};
 use config::LoadedConfig;
-use workspace::EntryState;
+use workspace::{EntryState, TreeOrigin};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -49,25 +50,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let loaded = config::load(cli.global.config.as_deref())?;
     match command {
         Command::Auth { action } => auth_command(&action, &loaded).await,
-        Command::Status => status_command(&loaded).await,
+        Command::Status => status_command(&loaded, cli.global.refresh).await,
         command => bail!("`{}` is not implemented yet", command.name()),
     }
 }
 
 /// Minimal status: GitLab projects mapped to local repositories.
 /// Git state columns come with milestone 2.
-async fn status_command(loaded: &LoadedConfig) -> anyhow::Result<ExitCode> {
+async fn status_command(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCode> {
     let gitlab_config = &loaded.config.gitlab;
     let root = loaded.workspace_root()?;
     let token = auth::resolve(&gitlab_config.host)?;
     let client = gitlab::Client::new(&gitlab_config.host, token)?;
-    let ws = workspace::Workspace::load(
-        &client,
-        &gitlab_config.group,
-        root,
-        gitlab::ProjectListOptions::default(),
-    )
-    .await?;
+    let options = gitlab::ProjectListOptions::default();
+    let cache_options = cache_options(loaded, options, refresh);
+    let ws =
+        workspace::Workspace::load(&client, &gitlab_config.group, root, options, &cache_options)
+            .await?;
 
     let (mut cloned, mut not_cloned, mut local_only) = (0, 0, 0);
     for entry in &ws.entries {
@@ -96,7 +95,27 @@ async fn status_command(loaded: &LoadedConfig) -> anyhow::Result<ExitCode> {
             .display(),
         ws.group.full_path,
     );
+    if let TreeOrigin::Cached { age } = ws.origin {
+        println!(
+            "(GitLab data cached {}, --refresh to update)",
+            cache::format_age(age)
+        );
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Cache settings for the group tree of the loaded config.
+fn cache_options(
+    loaded: &LoadedConfig,
+    options: gitlab::ProjectListOptions,
+    refresh: bool,
+) -> workspace::CacheOptions {
+    let gitlab = &loaded.config.gitlab;
+    workspace::CacheOptions {
+        cache: cache::TreeCache::new(&gitlab.host, &gitlab.group, options.include_archived),
+        max_age: loaded.config.cache.max_age,
+        refresh,
+    }
 }
 
 async fn auth_command(action: &AuthCommand, loaded: &LoadedConfig) -> anyhow::Result<ExitCode> {

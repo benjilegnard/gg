@@ -12,6 +12,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -62,6 +63,29 @@ pub struct Config {
     #[serde(default)]
     pub root: Option<PathBuf>,
     pub gitlab: GitlabConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CacheConfig {
+    /// How long the GitLab group tree is reused before it is fetched again
+    /// (e.g. `"24h"`, `"30m"`, `"0s"` to always fetch).
+    #[serde(default = "default_cache_max_age", with = "humantime_serde")]
+    pub max_age: Duration,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        CacheConfig {
+            max_age: default_cache_max_age(),
+        }
+    }
+}
+
+/// Groups and projects rarely move: one fetch a day is enough by default.
+fn default_cache_max_age() -> Duration {
+    Duration::from_secs(24 * 60 * 60)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -250,6 +274,21 @@ mod tests {
         let config = parse(VALID).unwrap();
         assert_eq!(config.gitlab.host, "https://gitlab.example.com");
         assert_eq!(config.gitlab.group, "groupA/groupB");
+    }
+
+    #[test]
+    fn cache_max_age() {
+        assert_eq!(
+            parse(VALID).unwrap().cache.max_age,
+            Duration::from_secs(86400)
+        );
+        let content = format!("{VALID}\n[cache]\nmax_age = \"30m\"\n");
+        assert_eq!(
+            parse(&content).unwrap().cache.max_age,
+            Duration::from_secs(1800)
+        );
+        let content = format!("{VALID}\n[cache]\nmax_age = \"soon\"\n");
+        assert!(matches!(parse(&content), Err(ConfigError::Parse { .. })));
     }
 
     #[test]

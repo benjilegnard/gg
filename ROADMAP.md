@@ -60,7 +60,9 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
   - [ ] new projects → offer clone
   - [ ] renamed / moved projects → move folder, update remote
   - [ ] deleted / archived projects → offer removal (with confirmation)
-- [ ] API response caching, rate-limit handling
+- [x] API response caching: group tree in `~/.cache/gg/`, `[cache] max_age` (default 24h), `--refresh`
+- [ ] Rate-limit handling (429 / `Retry-After`, `RateLimit-Remaining`)
+- [ ] Background cache refresh (TUI shows cached tree, refreshes in background)
 
 ## 6. Mass changes
 

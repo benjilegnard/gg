@@ -9,9 +9,13 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
-use crate::gitlab::{self, Group, Project, ProjectListOptions};
+use crate::{
+    cache::TreeCache,
+    gitlab::{self, Group, GroupTree, Project, ProjectListOptions},
+};
 
 /// A git repository found on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,9 +203,59 @@ pub enum WorkspaceError {
     Root { path: PathBuf, source: io::Error },
 }
 
+/// How the GitLab group tree cache is used.
+#[derive(Debug, Clone)]
+pub struct CacheOptions {
+    /// `None`: no cache (always fetch, never write).
+    pub cache: Option<TreeCache>,
+    /// A cached tree older than this is fetched again.
+    pub max_age: Duration,
+    /// Ignore the cached tree (but write the fetched one).
+    pub refresh: bool,
+}
+
+/// Where the GitLab group tree came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeOrigin {
+    Fetched,
+    Cached { age: Duration },
+}
+
+/// The cached tree when fresh, otherwise fetch it from GitLab and update the cache.
+async fn group_tree(
+    client: &gitlab::Client,
+    root_group: &str,
+    options: ProjectListOptions,
+    cache_options: &CacheOptions,
+) -> Result<(GroupTree, TreeOrigin), gitlab::GitlabError> {
+    let cache = cache_options.cache.as_ref();
+    if !cache_options.refresh
+        && let Some(cached) = cache.and_then(|c| c.load(SystemTime::now()))
+    {
+        if cached.age <= cache_options.max_age {
+            tracing::debug!(age_secs = cached.age.as_secs(), "using cached group tree");
+            return Ok((cached.tree, TreeOrigin::Cached { age: cached.age }));
+        }
+        tracing::debug!(
+            age_secs = cached.age.as_secs(),
+            "cached group tree is stale"
+        );
+    }
+
+    let tree = client.group_tree(root_group, options).await?;
+    if let Some(cache) = cache
+        && let Err(err) = cache.store(&tree, SystemTime::now())
+    {
+        tracing::warn!("cannot write cache {}: {err}", cache.path().display());
+    }
+    Ok((tree, TreeOrigin::Fetched))
+}
+
 /// The workspace: GitLab tree mapped to the local folder tree.
 #[derive(Debug)]
 pub struct Workspace {
+    /// Whether the GitLab tree was fetched or read from the cache.
+    pub origin: TreeOrigin,
     pub root: PathBuf,
     /// The root group.
     pub group: Group,
@@ -214,12 +268,14 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// List the GitLab tree and walk the local folder tree concurrently, then map them.
+    /// Get the GitLab tree (cache or API) and walk the local folder tree
+    /// concurrently, then map them.
     pub async fn load(
         client: &gitlab::Client,
         root_group: &str,
         root: &Path,
         options: ProjectListOptions,
+        cache_options: &CacheOptions,
     ) -> Result<Workspace, WorkspaceError> {
         let walk_root = root.to_path_buf();
         let walk = async {
@@ -232,18 +288,20 @@ impl Workspace {
                     source,
                 })
         };
-        let list = async { Ok(client.group_tree(root_group, options).await?) };
-        let (tree, discovery) = tokio::try_join!(list, walk)?;
+        let list = async { Ok(group_tree(client, root_group, options, cache_options).await?) };
+        let ((tree, origin), discovery) = tokio::try_join!(list, walk)?;
         tracing::info!(
             group = %tree.root.full_path,
             projects = tree.projects.len(),
             subgroups = tree.subgroups.len(),
             local_repos = discovery.repos.len(),
+            ?origin,
             "workspace loaded"
         );
 
         let entries = map_projects(root, &tree.root.full_path, tree.projects, discovery.repos);
         Ok(Workspace {
+            origin,
             root: root.to_path_buf(),
             group: tree.root,
             subgroups: tree.subgroups,
@@ -398,9 +456,21 @@ mod tests {
         let client =
             gitlab::Client::new(&server.uri(), Token::new("t".into(), TokenSource::Env)).unwrap();
 
-        let ws = Workspace::load(&client, "a/b", tmp.path(), ProjectListOptions::default())
-            .await
-            .unwrap();
+        let no_cache = CacheOptions {
+            cache: None,
+            max_age: Duration::ZERO,
+            refresh: false,
+        };
+        let ws = Workspace::load(
+            &client,
+            "a/b",
+            tmp.path(),
+            ProjectListOptions::default(),
+            &no_cache,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ws.origin, TreeOrigin::Fetched);
         assert_eq!(ws.group.id, 1);
         assert_eq!(ws.subgroups.len(), 1);
         let states: Vec<_> = ws
@@ -418,6 +488,83 @@ mod tests {
             [("b/api", false), ("b/stray", false), ("b/web/app", true)]
         );
         assert!(matches!(ws.entries[1].state, EntryState::LocalOnly));
+    }
+
+    /// Mock a GitLab with an empty root group `a/b`; each listing must be called `calls` times.
+    async fn mock_tree(server: &wiremock::MockServer, calls: u64) {
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+        let group = serde_json::json!({
+            "id": 1, "name": "b", "path": "b", "full_path": "a/b",
+            "parent_id": null, "web_url": "https://x/a/b",
+        });
+        Mock::given(path("/api/v4/groups/a%2Fb"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(group))
+            .expect(calls)
+            .mount(server)
+            .await;
+        for list in ["descendant_groups", "projects"] {
+            Mock::given(path(format!("/api/v4/groups/a%2Fb/{list}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .expect(calls)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn cached_tree_case(
+        cache_age: Duration,
+        refresh: bool,
+        expected_calls: u64,
+    ) -> (TreeOrigin, Option<Duration>) {
+        use crate::auth::{Token, TokenSource};
+        let server = wiremock::MockServer::start().await;
+        mock_tree(&server, expected_calls).await;
+        let client =
+            gitlab::Client::new(&server.uri(), Token::new("t".into(), TokenSource::Env)).unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let cache = TreeCache::in_dir(tmp.path(), &server.uri(), "a/b", false);
+        let tree = GroupTree {
+            root: serde_json::from_value(serde_json::json!({
+                "id": 1, "name": "b", "path": "b", "full_path": "a/b",
+                "parent_id": null, "web_url": "https://x/a/b",
+            }))
+            .unwrap(),
+            subgroups: vec![],
+            projects: vec![],
+        };
+        cache.store(&tree, SystemTime::now() - cache_age).unwrap();
+
+        let options = CacheOptions {
+            cache: Some(cache.clone()),
+            max_age: Duration::from_secs(3600),
+            refresh,
+        };
+        let (_, origin) = group_tree(&client, "a/b", ProjectListOptions::default(), &options)
+            .await
+            .unwrap();
+        let age_after = cache.load(SystemTime::now()).map(|c| c.age);
+        (origin, age_after)
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_is_used_without_api_calls() {
+        let (origin, _) = cached_tree_case(Duration::from_secs(600), false, 0).await;
+        assert!(matches!(origin, TreeOrigin::Cached { age } if age >= Duration::from_secs(600)));
+    }
+
+    #[tokio::test]
+    async fn stale_cache_is_fetched_and_rewritten() {
+        let (origin, age_after) = cached_tree_case(Duration::from_secs(7200), false, 1).await;
+        assert_eq!(origin, TreeOrigin::Fetched);
+        assert!(age_after.unwrap() < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn refresh_ignores_fresh_cache() {
+        let (origin, age_after) = cached_tree_case(Duration::from_secs(600), true, 1).await;
+        assert_eq!(origin, TreeOrigin::Fetched);
+        assert!(age_after.unwrap() < Duration::from_secs(60));
     }
 
     #[test]

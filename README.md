@@ -73,7 +73,7 @@ gg change --branch chore/bump-node-22 \
 - Open MR counts, archived repos skipped by default
 - Detects renamed / moved / deleted projects
 - Token from `GITLAB_TOKEN` or system keyring (never stored in config)
-- API response caching, rate-limit aware
+- API response caching (group tree cached 24h by default, `--refresh` to update), rate-limit aware
 
 ### Other
 
@@ -115,6 +115,10 @@ main_branch = "develop"
 protocol = "ssh"          # or "https"
 depth = 0                 # 0 = full clone
 include_archived = false
+
+[cache]
+# GitLab groups / projects listing is cached in ~/.cache/gg/, use --refresh to update it
+max_age = "24h"
 
 [run]
 jobs = 16                 # parallelism
