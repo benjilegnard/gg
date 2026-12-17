@@ -35,6 +35,11 @@ impl Client {
 
     /// All projects of a group and its descendant groups. Projects shared with
     /// the group from elsewhere are excluded: they are not part of the tree.
+    ///
+    /// Archived projects are skipped by default, using the `simple`
+    /// representation: much cheaper for GitLab to build and smaller, but it has
+    /// no `archived` field. With `include_archived`, the full representation is
+    /// used so that `Project::archived` stays accurate.
     pub async fn group_projects(
         &self,
         full_path: &str,
@@ -47,7 +52,7 @@ impl Client {
             ("sort", "asc"),
         ];
         if !options.include_archived {
-            query.push(("archived", "false"));
+            query.extend([("archived", "false"), ("simple", "true")]);
         }
         self.get_paged(self.url(&["groups", full_path, "projects"]), &query)
             .await
@@ -126,6 +131,7 @@ mod tests {
             .and(query_param("include_subgroups", "true"))
             .and(query_param("with_shared", "false"))
             .and(query_param("archived", "false"))
+            .and(query_param("simple", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([project(1, "a/b/p")])))
             .expect(1)
             .mount(&server)
@@ -142,6 +148,7 @@ mod tests {
         let (server, client) = setup().await;
         Mock::given(path("/api/v4/groups/a/projects"))
             .and(query_param_is_missing("archived"))
+            .and(query_param_is_missing("simple"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .expect(1)
             .mount(&server)

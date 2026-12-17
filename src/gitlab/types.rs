@@ -91,6 +91,19 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_simple_representation_without_default_branch() {
+        // `simple=true` omits `default_branch` for some projects, and never has `archived`.
+        let p: Project = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "p", "path": "p", "path_with_namespace": "a/p",
+            "ssh_url_to_repo": "git@x:a/p.git", "http_url_to_repo": "https://x/a/p.git",
+            "web_url": "https://x/a/p", "topics": [],
+        }))
+        .unwrap();
+        assert_eq!(p.default_branch, None);
+        assert!(!p.archived);
+    }
+
+    #[test]
     fn workspace_path() {
         let p = project("groupA/groupB/backend/api");
         assert_eq!(

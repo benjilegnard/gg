@@ -254,7 +254,7 @@ mod tests {
     use serde::Deserialize;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path, query_param},
+        matchers::{header, header_regex, method, path, query_param},
     };
 
     #[derive(Debug, Deserialize, PartialEq)]
@@ -325,6 +325,32 @@ mod tests {
         );
         assert_eq!(error_message(""), "(empty response)");
         assert_eq!(error_message(&"x".repeat(300)).len(), 203);
+    }
+
+    #[tokio::test]
+    async fn accepts_and_decodes_gzip() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(br#"{"id": 42}"#).unwrap();
+        let body = encoder.finish().unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(path("/api/v4/thing"))
+            .and(header_regex("accept-encoding", "gzip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+        let item: Item = client.get(client.url(&["thing"])).await.unwrap();
+        assert_eq!(item, Item { id: 42 });
     }
 
     #[tokio::test]
