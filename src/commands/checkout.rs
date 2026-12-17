@@ -62,7 +62,7 @@ pub async fn run(
     checkout: CheckoutArgs,
 ) -> anyhow::Result<ExitCode> {
     git::version().await?;
-    let ws = super::open_workspace(loaded, args.refresh, args.filter).await?;
+    let (ws, _) = super::open_workspace(loaded, args.refresh, args.filter).await?;
     let options = args.engine_options(loaded);
     let clone_options = clone_options(&loaded.config.clone, &checkout);
     tracing::debug!(?options, ?clone_options, "checkout");

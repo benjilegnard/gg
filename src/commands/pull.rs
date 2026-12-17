@@ -41,7 +41,7 @@ pub struct RepoResult {
 
 pub async fn run(loaded: &LoadedConfig, args: super::RunArgs<'_>) -> anyhow::Result<ExitCode> {
     git::version().await?;
-    let ws = super::open_workspace(loaded, args.refresh, args.filter).await?;
+    let (ws, _) = super::open_workspace(loaded, args.refresh, args.filter).await?;
     let options = args.engine_options(loaded);
 
     let not_cloned = ws

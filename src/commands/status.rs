@@ -10,7 +10,6 @@
 
 use std::{
     io::{self, IsTerminal, Write},
-    path::PathBuf,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -19,10 +18,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     config::LoadedConfig,
-    engine::{self, Finished},
+    engine,
     filter::Filter,
     git::RepoStatus,
-    local::{self, LocalState},
+    local::LocalState,
     workspace::{self, EntryState},
 };
 
@@ -39,42 +38,11 @@ pub async fn run(
     refresh: bool,
     filter: &Filter,
 ) -> anyhow::Result<ExitCode> {
-    let ws = super::open_workspace(loaded, refresh, filter).await?;
-
-    // Local reads: disk and CPU bound, one per core.
-    let options = engine::Options {
-        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
-        timeout: loaded.config.run.timeout(),
-        fail_fast: false,
+    let (ws, states) = super::open_workspace(loaded, refresh, filter).await?;
+    let (states, stopped) = match states {
+        Some(states) => (states, None),
+        None => super::read_states(&ws.entries, loaded.config.run.timeout()).await,
     };
-    let cloned: Vec<(usize, PathBuf)> = ws
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e.state, EntryState::Cloned(_)))
-        .map(|(index, e)| (index, e.path.clone()))
-        .collect();
-    let report = engine::run(
-        cloned,
-        options,
-        |(_, path)| {
-            let path = path.clone();
-            async move { local::read(&path).await.map_err(|err| format!("{err:#}")) }
-        },
-        Result::is_err,
-        |_, _, _| {},
-    )
-    .await;
-    let mut states: Vec<Option<Result<LocalState, String>>> = vec![None; ws.entries.len()];
-    for ((index, _), finished) in report.results {
-        states[index] = Some(match finished {
-            Finished::Done(state) => state,
-            Finished::TimedOut(limit) => Err(format!(
-                "timed out after {}",
-                engine::format_duration(limit)
-            )),
-        });
-    }
 
     let group_folder = workspace::group_folder(&ws.group.full_path);
     let prefix = format!("{group_folder}/");
@@ -124,7 +92,7 @@ pub async fn run(
     }
     super::print_cache_note(&ws);
 
-    Ok(if report.stopped == Some(engine::Stop::Interrupted) {
+    Ok(if stopped == Some(engine::Stop::Interrupted) {
         ExitCode::from(130)
     } else if counts.failed > 0 {
         ExitCode::FAILURE
@@ -155,7 +123,8 @@ impl Row {
     ) -> Row {
         let path = path.to_string();
         match (entry, state) {
-            (EntryState::Cloned(_), Some(Ok(state))) => {
+            (EntryState::Cloned(_) | EntryState::LocalOnly, Some(Ok(state))) => {
+                let local_only = matches!(entry, EntryState::LocalOnly);
                 let status = &state.status;
                 let (age, summary) = match &state.last_commit {
                     Some(commit) => {
@@ -165,8 +134,13 @@ impl Row {
                     }
                     None => (String::new(), "(no commits)".to_string()),
                 };
+                let summary = if local_only {
+                    format!("(not on GitLab) {summary}")
+                } else {
+                    summary
+                };
                 Row {
-                    marker: "●",
+                    marker: if local_only { "?" } else { "●" },
                     path,
                     branch: status.branch.as_deref().unwrap_or("(detached)").into(),
                     sync: sync(status),
@@ -179,7 +153,7 @@ impl Row {
                     summary,
                 }
             }
-            (EntryState::Cloned(_), Some(Err(err))) => Row {
+            (EntryState::Cloned(_) | EntryState::LocalOnly, Some(Err(err))) => Row {
                 marker: "✗",
                 path,
                 summary: err.clone(),
@@ -356,6 +330,8 @@ impl Counts {
             EntryState::LocalOnly => self.local_only += 1,
         }
         match state {
+            // The details are a subset of "cloned".
+            Some(Ok(_)) if !matches!(entry, EntryState::Cloned(_)) => {}
             Some(Ok(state)) => {
                 let (ahead, behind) = state.status.ahead_behind.unwrap_or_default();
                 self.behind += usize::from(behind > 0);
@@ -393,7 +369,7 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gitlab::Project;
+    use crate::{gitlab::Project, local};
 
     fn status(upstream: Option<&str>, ab: Option<(u32, u32)>, changes: u32) -> RepoStatus {
         RepoStatus {
@@ -475,6 +451,7 @@ mod tests {
             10 * 86_400 - 7200,
         ));
         let failed = Err("cannot read".to_string());
+        let local_only = Ok(state(status(up, Some((0, 0)), 1), "Script", 7 * 86_400));
         vec![
             Row::new(
                 "api-gateway",
@@ -486,6 +463,7 @@ mod tests {
             Row::new("broken", &EntryState::Cloned(project()), Some(&failed), now),
             Row::new("admin-portal", &EntryState::NotCloned(project()), None, now),
             Row::new("old", &EntryState::LocalOnly, None, now),
+            Row::new("tool", &EntryState::LocalOnly, Some(&local_only), now),
         ]
     }
 
@@ -498,6 +476,7 @@ mod tests {
             "✗ broken                               cannot read",
             "○ admin-portal                         (not cloned)",
             "? old                                  (not on GitLab)",
+            "? tool          main          ✚1       3d  (not on GitLab) Script",
             "",
         ]
         .join("\n");
@@ -560,6 +539,13 @@ mod tests {
         assert_eq!(
             counts.summary(),
             "2 cloned (1 behind, 1 ahead, 1 with changes), 1 not cloned, 0 not on GitLab"
+        );
+        // Local-only repositories are not part of the "cloned" details.
+        counts.add(&EntryState::LocalOnly, Some(&behind));
+        assert!(
+            counts
+                .summary()
+                .starts_with("2 cloned (1 behind, 1 ahead, 1 with changes)")
         );
         let mut empty = Counts::default();
         empty.add(&EntryState::LocalOnly, None);

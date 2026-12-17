@@ -29,7 +29,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] Local git state via `gix` / `git2`: branch, ahead/behind, dirty, last commit (`gix`, falls back to the `git` binary; used by `gg pull` and `gg status`)
 - [x] `gg status`: compact table output (project, branch, sync, changes count, last commit age + summary; fits the terminal width; pipeline column comes with the GitLab pipeline item)
 - [x] Filters: group path glob, name regex, gitlab topics (`src/filter.rs`, applied in `open_workspace` for every command)
-- [ ] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch`
+- [x] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch` (local state read only when needed, reused by `gg status`; local-only repos included)
 - [ ] Content filters: `--has-file`, `--contains`
 - [ ] Named filter sets in config (`--set`)
 - [ ] `--output json` on all commands

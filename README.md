@@ -52,7 +52,9 @@ Every command accepts filters:
 
 - `--filter` paths are relative to the root group, case-insensitive. A group selects everything below it (`--filter backend`), `*` stays in one segment, `**` crosses them, and a glob without `/` matches at any depth (`--filter "api-*"` finds `backend/api-gateway`).
 - `--name` matches the GitLab project name or its path slug.
-- A repeated flag means "any of them" (`--topic java --topic go`); different flags must all match (`--filter backend --topic go`).
+- `--dirty`: tracked files changed (untracked files ignored). `--behind`: behind the upstream branch as of the last fetch (`gg pull` or `git fetch` updates it). `--on-branch`: exact name of the checked out branch. These also match local repositories that are not on GitLab, and never match projects that are not cloned.
+- `--not-cloned`: GitLab projects without a local folder (e.g. `gg status --not-cloned`, `gg checkout --not-cloned --topic java`).
+- A repeated flag means "any of them" (`--topic java --topic go`); different flags must all match (`--filter backend --topic go`, `--dirty --behind`).
 
 In the TUI, multi-select repos with `space` and apply an action to the selection.
 

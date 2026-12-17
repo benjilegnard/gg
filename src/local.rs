@@ -31,6 +31,10 @@ pub struct LocalState {
     pub last_commit: Option<Commit>,
 }
 
+/// State of one workspace entry: `None` when not read (not on disk, or run
+/// interrupted), the error message when reading failed.
+pub type StateSlot = Option<Result<LocalState, String>>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum LocalError {
     #[error("cannot read repository with gix")]

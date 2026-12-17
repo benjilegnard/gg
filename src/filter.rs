@@ -9,6 +9,11 @@
 //! - `--name REGEX`: project name or path slug (folder name for local-only
 //!   folders).
 //! - `--topic TOPIC` (repeatable): GitLab topic, case-insensitive.
+//! - `--not-cloned`: GitLab projects without a local folder.
+//! - Git state (needs reading each repository, see [`Filter::needs_local_state`]):
+//!   `--dirty` (changed tracked files), `--behind` (behind the upstream as of
+//!   the last fetch), `--on-branch BRANCH` (checked out branch). Projects not
+//!   cloned never match these.
 //!
 //! Values of one flag are alternatives (any matches); different flags must all
 //! match.
@@ -18,7 +23,9 @@ use regex::Regex;
 
 use crate::{
     cli::Filters,
+    git::RepoStatus,
     gitlab::Project,
+    local::StateSlot,
     workspace::{Entry, EntryState},
 };
 
@@ -42,15 +49,15 @@ pub struct Filter {
     name: Option<Regex>,
     /// Lowercase.
     topics: Vec<String>,
+    not_cloned: bool,
+    dirty: bool,
+    behind: bool,
+    on_branch: Option<String>,
 }
 
 impl Filter {
     pub fn new(filters: &Filters) -> Result<Filter, FilterError> {
         let not_implemented = [
-            ("dirty", filters.dirty),
-            ("behind", filters.behind),
-            ("not-cloned", filters.not_cloned),
-            ("on-branch", filters.on_branch.is_some()),
             ("has-file", filters.has_file.is_some()),
             ("contains", filters.contains.is_some()),
             ("set", filters.set.is_some()),
@@ -75,12 +82,70 @@ impl Filter {
             globs,
             name: filters.name.as_deref().map(Regex::new).transpose()?,
             topics: filters.topics.iter().map(|t| t.to_lowercase()).collect(),
+            not_cloned: filters.not_cloned,
+            dirty: filters.dirty,
+            behind: filters.behind,
+            on_branch: filters.on_branch.clone(),
         })
     }
 
     /// No filter flag given.
     pub fn is_empty(&self) -> bool {
-        self.globs.is_none() && self.name.is_none() && self.topics.is_empty()
+        self.globs.is_none()
+            && self.name.is_none()
+            && self.topics.is_empty()
+            && !self.not_cloned
+            && !self.needs_local_state()
+    }
+
+    /// Some filters need the local git state: read it for the entries kept by
+    /// [`Filter::apply`], then call [`Filter::apply_states`].
+    pub fn needs_local_state(&self) -> bool {
+        self.dirty || self.behind || self.on_branch.is_some()
+    }
+
+    /// Git state filters.
+    pub fn matches_state(&self, status: &RepoStatus) -> bool {
+        if self.dirty && !status.is_dirty() {
+            return false;
+        }
+        if self.behind && !status.ahead_behind.is_some_and(|(_, behind)| behind > 0) {
+            return false;
+        }
+        if let Some(branch) = &self.on_branch
+            && status.branch.as_ref() != Some(branch)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Keep the entries whose state matches; `states` is aligned with
+    /// `entries` and filtered with them. Entries that could not be read are
+    /// dropped with a warning. Returns how many were removed.
+    pub fn apply_states(&self, entries: &mut Vec<Entry>, states: &mut Vec<StateSlot>) -> usize {
+        debug_assert_eq!(entries.len(), states.len());
+        if !self.needs_local_state() {
+            return 0;
+        }
+        let keep: Vec<bool> = entries
+            .iter()
+            .zip(states.iter())
+            .map(|(entry, state)| match state {
+                Some(Ok(state)) => self.matches_state(&state.status),
+                Some(Err(err)) => {
+                    tracing::warn!("cannot read {}: {err}", entry.relative_path);
+                    false
+                }
+                None => false,
+            })
+            .collect();
+        let before = entries.len();
+        let mut flags = keep.iter();
+        entries.retain(|_| *flags.next().unwrap_or(&false));
+        let mut flags = keep.iter();
+        states.retain(|_| *flags.next().unwrap_or(&false));
+        before - entries.len()
     }
 
     /// `path`: relative to the root group folder (`backend/api-gateway`).
@@ -129,6 +194,14 @@ impl Filter {
         let before = entries.len();
         let prefix = format!("{group_folder}/");
         entries.retain(|entry| {
+            let not_cloned = matches!(entry.state, EntryState::NotCloned(_));
+            if self.not_cloned && !not_cloned {
+                return false;
+            }
+            // Nothing on disk: no git state to match.
+            if self.needs_local_state() && not_cloned {
+                return false;
+            }
             let path = entry
                 .relative_path
                 .strip_prefix(&prefix)
@@ -302,11 +375,121 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FilterError::Regex(_)));
         let err = Filter::new(&Filters {
-            dirty: true,
+            has_file: Some("package.json".into()),
             ..filters()
         })
         .unwrap_err();
-        assert_eq!(err.to_string(), "`--dirty` is not implemented yet");
+        assert_eq!(err.to_string(), "`--has-file` is not implemented yet");
+    }
+
+    fn entry(relative: &str, state: EntryState) -> Entry {
+        Entry {
+            relative_path: relative.to_string(),
+            path: PathBuf::from("/ws").join(relative),
+            state,
+        }
+    }
+
+    fn cloned(path: &str) -> EntryState {
+        EntryState::Cloned(Box::new(project(&format!("g/{path}"), path, &[])))
+    }
+
+    fn not_cloned(path: &str) -> EntryState {
+        EntryState::NotCloned(Box::new(project(&format!("g/{path}"), path, &[])))
+    }
+
+    fn repo_status(branch: Option<&str>, ab: Option<(u32, u32)>, changes: u32) -> RepoStatus {
+        RepoStatus {
+            branch: branch.map(String::from),
+            upstream: ab.map(|_| "origin/main".to_string()),
+            ahead_behind: ab,
+            changes,
+        }
+    }
+
+    #[test]
+    fn not_cloned_needs_no_git_state() {
+        let filter = Filter::new(&Filters {
+            not_cloned: true,
+            ..filters()
+        })
+        .unwrap();
+        assert!(!filter.is_empty());
+        assert!(!filter.needs_local_state());
+        let mut entries = vec![
+            entry("g/a", cloned("a")),
+            entry("g/b", not_cloned("b")),
+            entry("g/c", EntryState::LocalOnly),
+        ];
+        assert_eq!(filter.apply(&mut entries, "g"), 2);
+        assert_eq!(entries[0].relative_path, "g/b");
+    }
+
+    #[test]
+    fn git_state_filters() {
+        let with = |f: Filters| Filter::new(&f).unwrap();
+        let dirty = with(Filters {
+            dirty: true,
+            ..filters()
+        });
+        let behind = with(Filters {
+            behind: true,
+            ..filters()
+        });
+        let on_main = with(Filters {
+            on_branch: Some("main".into()),
+            ..filters()
+        });
+        for filter in [&dirty, &behind, &on_main] {
+            assert!(filter.needs_local_state());
+            assert!(!filter.is_empty());
+        }
+        assert!(dirty.matches_state(&repo_status(Some("main"), Some((0, 0)), 2)));
+        assert!(!dirty.matches_state(&repo_status(Some("main"), Some((0, 0)), 0)));
+        assert!(behind.matches_state(&repo_status(Some("main"), Some((1, 3)), 0)));
+        // Ahead only, no upstream, gone upstream: not behind.
+        assert!(!behind.matches_state(&repo_status(Some("main"), Some((2, 0)), 0)));
+        assert!(!behind.matches_state(&repo_status(Some("main"), None, 0)));
+        assert!(on_main.matches_state(&repo_status(Some("main"), None, 0)));
+        assert!(!on_main.matches_state(&repo_status(Some("main-2"), None, 0)));
+        assert!(!on_main.matches_state(&repo_status(None, None, 0)));
+        // Combined: all must match.
+        let both = with(Filters {
+            dirty: true,
+            behind: true,
+            ..filters()
+        });
+        assert!(both.matches_state(&repo_status(Some("main"), Some((0, 1)), 1)));
+        assert!(!both.matches_state(&repo_status(Some("main"), Some((0, 1)), 0)));
+    }
+
+    #[test]
+    fn apply_states_keeps_matching_and_drops_unreadable() {
+        let filter = Filter::new(&Filters {
+            dirty: true,
+            ..filters()
+        })
+        .unwrap();
+        let mut entries = vec![
+            entry("g/a", cloned("a")),
+            entry("g/b", not_cloned("b")),
+            entry("g/c", EntryState::LocalOnly),
+            entry("g/d", cloned("d")),
+            entry("g/e", cloned("e")),
+        ];
+        // Not cloned projects are dropped before reading.
+        assert_eq!(filter.apply(&mut entries, "g"), 1);
+        let state = |changes| {
+            Some(Ok(crate::local::LocalState {
+                status: repo_status(Some("main"), Some((0, 0)), changes),
+                last_commit: None,
+            }))
+        };
+        let mut states = vec![state(1), state(3), state(0), Some(Err("broken".into()))];
+        assert_eq!(filter.apply_states(&mut entries, &mut states), 2);
+        let kept: Vec<_> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(kept, ["g/a", "g/c"]);
+        assert_eq!(states.len(), 2);
     }
 
     #[test]
