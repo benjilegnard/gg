@@ -62,6 +62,33 @@ pub async fn read(repo: &Path) -> Result<LocalState, LocalError> {
     }
 }
 
+/// Some tracked file (from the index, paths from the repository root)
+/// satisfies `matches`: `gix` first, then `git ls-files`.
+pub async fn has_file<F>(repo: &Path, matches: F) -> Result<bool, LocalError>
+where
+    F: Fn(&str) -> bool + Clone + Send + 'static,
+{
+    let path = repo.to_path_buf();
+    let check = matches.clone();
+    match tokio::task::spawn_blocking(move || has_file_with_gix(&path, &check)).await? {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            tracing::debug!(repo = %repo.display(), error = %error_chain(&err), "gix failed, using git");
+            Ok(git::ls_files(repo).await?.iter().any(|p| matches(p)))
+        }
+    }
+}
+
+/// Synchronous index lookup.
+pub fn has_file_with_gix(repo: &Path, matches: &dyn Fn(&str) -> bool) -> Result<bool, LocalError> {
+    let repo = gix::open(repo).map_err(gix_error)?;
+    let index = repo.index_or_empty().map_err(gix_error)?;
+    Ok(index
+        .entries()
+        .iter()
+        .any(|entry| entry.path(&index).to_str().is_ok_and(matches)))
+}
+
 /// Only the branch state (for `gg pull`).
 pub async fn status(repo: &Path) -> Result<RepoStatus, LocalError> {
     read(repo).await.map(|state| state.status)
@@ -330,6 +357,29 @@ mod tests {
             assert_eq!(state, read_with_git(&f.repo).await.unwrap(), "{args:?}");
             assert!(state.status.is_dirty(), "{args:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn has_file_uses_tracked_files() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.repo.join("src/app")).unwrap();
+        fs::write(f.repo.join("src/app/main.rs"), "x").unwrap();
+        run_git(&f.repo, &["add", "src"]);
+        fs::write(f.repo.join("untracked.txt"), "x").unwrap();
+        let has = async |name: &'static str| {
+            let gix = has_file_with_gix(&f.repo, &|p| p == name).unwrap();
+            let fallback = git::ls_files(&f.repo)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p == name);
+            assert_eq!(gix, fallback, "{name}");
+            has_file(&f.repo, move |p| p == name).await.unwrap()
+        };
+        assert!(has("README").await);
+        assert!(has("src/app/main.rs").await, "staged files are tracked");
+        assert!(!has("untracked.txt").await);
+        assert!(!has("main.rs").await);
     }
 
     #[tokio::test]

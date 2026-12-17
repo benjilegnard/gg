@@ -30,7 +30,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] `gg status`: compact table output (project, branch, sync, changes count, last commit age + summary; fits the terminal width; pipeline column comes with the GitLab pipeline item)
 - [x] Filters: group path glob, name regex, gitlab topics (`src/filter.rs`, applied in `open_workspace` for every command)
 - [x] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch` (local state read only when needed, reused by `gg status`; local-only repos included)
-- [ ] Content filters: `--has-file`, `--contains`
+- [x] Content filters: `--has-file`, `--contains` (tracked files from the index / `git grep -q -I -E`, checked last)
 - [ ] Named filter sets in config (`--set`)
 - [ ] `--output json` on all commands
 

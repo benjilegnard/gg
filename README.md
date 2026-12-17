@@ -45,14 +45,16 @@ Every command accepts filters:
 --name "^api-"               # repo name regex
 --topic deps                 # gitlab topics
 --dirty / --behind / --not-cloned / --on-branch=feat/x   # git state
---has-file package.json      # repo content
---contains "lodash@4"        # grep-based selection
+--has-file package.json      # tracked file (path, folder or glob)
+--contains "lodash@4"        # tracked files match this regex (git grep -E)
 --set frontend               # named filter set from config
 ```
 
 - `--filter` paths are relative to the root group, case-insensitive. A group selects everything below it (`--filter backend`), `*` stays in one segment, `**` crosses them, and a glob without `/` matches at any depth (`--filter "api-*"` finds `backend/api-gateway`).
 - `--name` matches the GitLab project name or its path slug.
 - `--dirty`: tracked files changed (untracked files ignored). `--behind`: behind the upstream branch as of the last fetch (`gg pull` or `git fetch` updates it). `--on-branch`: exact name of the checked out branch. These also match local repositories that are not on GitLab, and never match projects that are not cloned.
+- `--has-file`: a tracked file, path from the repository root (`package.json`), a folder (`.github/workflows`), or a glob where `*` stays in one folder and `**` crosses them (`"**/*.csproj"`). Untracked and ignored files (`node_modules`) are not considered.
+- `--contains`: an extended regex (`git grep -E`) searched in the tracked text files of the working tree (binary files skipped), e.g. `--contains 'log4j-core.*2\.1[0-6]'`. Content filters run last, on the repositories left by the other filters.
 - `--not-cloned`: GitLab projects without a local folder (e.g. `gg status --not-cloned`, `gg checkout --not-cloned --topic java`).
 - A repeated flag means "any of them" (`--topic java --topic go`); different flags must all match (`--filter backend --topic go`, `--dirty --behind`).
 

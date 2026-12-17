@@ -14,18 +14,25 @@
 //!   `--dirty` (changed tracked files), `--behind` (behind the upstream as of
 //!   the last fetch), `--on-branch BRANCH` (checked out branch). Projects not
 //!   cloned never match these.
+//! - Content (checked last, on the remaining repositories, see
+//!   [`Filter::needs_content`]): `--has-file PATH` (tracked file: a path from
+//!   the repository root, a folder, or a glob where `*` stays in one folder and
+//!   `**` crosses them) and `--contains PATTERN` (extended regex searched in
+//!   the tracked files of the working tree, `git grep -E`).
 //!
 //! Values of one flag are alternatives (any matches); different flags must all
 //! match.
+
+use std::path::Path;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
 use crate::{
     cli::Filters,
-    git::RepoStatus,
+    git::{self, RepoStatus},
     gitlab::Project,
-    local::StateSlot,
+    local::{self, StateSlot},
     workspace::{Entry, EntryState},
 };
 
@@ -33,6 +40,12 @@ use crate::{
 pub enum FilterError {
     #[error("invalid --filter glob {pattern:?}")]
     Glob {
+        pattern: String,
+        #[source]
+        source: globset::Error,
+    },
+    #[error("invalid --has-file glob {pattern:?}")]
+    FileGlob {
         pattern: String,
         #[source]
         source: globset::Error,
@@ -53,15 +66,67 @@ pub struct Filter {
     dirty: bool,
     behind: bool,
     on_branch: Option<String>,
+    has_files: Option<FileMatcher>,
+    contains: Vec<String>,
+}
+
+/// `--has-file` values: plain paths (a file, or a folder: anything below it)
+/// and globs, all relative to the repository root.
+#[derive(Debug, Clone)]
+pub struct FileMatcher {
+    paths: Vec<String>,
+    globs: Option<GlobSet>,
+}
+
+impl FileMatcher {
+    pub fn new(patterns: &[String]) -> Result<FileMatcher, FilterError> {
+        let mut paths = Vec::new();
+        let mut globs = GlobSetBuilder::new();
+        let mut has_globs = false;
+        for pattern in patterns {
+            let trimmed = pattern.trim_start_matches("./").trim_matches('/');
+            let error = |source| FilterError::FileGlob {
+                pattern: pattern.clone(),
+                source,
+            };
+            if trimmed.contains(['*', '?', '[', '{']) {
+                let glob = GlobBuilder::new(trimmed)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(error)?;
+                globs.add(glob);
+                has_globs = true;
+            } else {
+                paths.push(trimmed.to_string());
+            }
+        }
+        let globs = if has_globs {
+            Some(globs.build().map_err(|source| FilterError::FileGlob {
+                pattern: patterns.join(" "),
+                source,
+            })?)
+        } else {
+            None
+        };
+        Ok(FileMatcher { paths, globs })
+    }
+
+    /// `path`: a tracked file, relative to the repository root.
+    pub fn matches(&self, path: &str) -> bool {
+        let under = |dir: &str| {
+            path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+        };
+        self.paths.iter().any(|p| under(p))
+            || self
+                .globs
+                .as_ref()
+                .is_some_and(|globs| globs.is_match(path))
+    }
 }
 
 impl Filter {
     pub fn new(filters: &Filters) -> Result<Filter, FilterError> {
-        let not_implemented = [
-            ("has-file", filters.has_file.is_some()),
-            ("contains", filters.contains.is_some()),
-            ("set", filters.set.is_some()),
-        ];
+        let not_implemented = [("set", filters.set.is_some())];
         if let Some((flag, _)) = not_implemented.into_iter().find(|(_, used)| *used) {
             return Err(FilterError::NotImplemented(flag));
         }
@@ -86,6 +151,12 @@ impl Filter {
             dirty: filters.dirty,
             behind: filters.behind,
             on_branch: filters.on_branch.clone(),
+            has_files: if filters.has_files.is_empty() {
+                None
+            } else {
+                Some(FileMatcher::new(&filters.has_files)?)
+            },
+            contains: filters.contains.clone(),
         })
     }
 
@@ -96,6 +167,37 @@ impl Filter {
             && self.topics.is_empty()
             && !self.not_cloned
             && !self.needs_local_state()
+            && !self.needs_content()
+    }
+
+    /// Content filters: check them with [`Filter::matches_content`] on the
+    /// entries left after the other filters.
+    pub fn needs_content(&self) -> bool {
+        self.has_files.is_some() || !self.contains.is_empty()
+    }
+
+    /// Filters needing the repository on disk.
+    fn needs_disk(&self) -> bool {
+        self.needs_local_state() || self.needs_content()
+    }
+
+    /// Content filters on the repository at `repo`. The error is a message.
+    pub async fn matches_content(&self, repo: &Path) -> Result<bool, String> {
+        if let Some(files) = &self.has_files {
+            let files = files.clone();
+            let found = local::has_file(repo, move |path| files.matches(path))
+                .await
+                .map_err(|err| format!("{err:#}"))?;
+            if !found {
+                return Ok(false);
+            }
+        }
+        if !self.contains.is_empty() {
+            return git::grep_quiet(repo, &self.contains)
+                .await
+                .map_err(|err| format!("{err:#}"));
+        }
+        Ok(true)
     }
 
     /// Some filters need the local git state: read it for the entries kept by
@@ -140,12 +242,7 @@ impl Filter {
                 None => false,
             })
             .collect();
-        let before = entries.len();
-        let mut flags = keep.iter();
-        entries.retain(|_| *flags.next().unwrap_or(&false));
-        let mut flags = keep.iter();
-        states.retain(|_| *flags.next().unwrap_or(&false));
-        before - entries.len()
+        retain_aligned(entries, Some(states), &keep)
     }
 
     /// `path`: relative to the root group folder (`backend/api-gateway`).
@@ -198,8 +295,8 @@ impl Filter {
             if self.not_cloned && !not_cloned {
                 return false;
             }
-            // Nothing on disk: no git state to match.
-            if self.needs_local_state() && not_cloned {
+            // Nothing on disk: no git state or content to match.
+            if self.needs_disk() && not_cloned {
                 return false;
             }
             let path = entry
@@ -214,6 +311,23 @@ impl Filter {
         });
         before - entries.len()
     }
+}
+
+/// Keep the entries (and their states, aligned) where `keep` is true. Returns
+/// how many were removed.
+pub fn retain_aligned(
+    entries: &mut Vec<Entry>,
+    states: Option<&mut Vec<StateSlot>>,
+    keep: &[bool],
+) -> usize {
+    let before = entries.len();
+    let mut flags = keep.iter();
+    entries.retain(|_| *flags.next().unwrap_or(&false));
+    if let Some(states) = states {
+        let mut flags = keep.iter();
+        states.retain(|_| *flags.next().unwrap_or(&false));
+    }
+    before - entries.len()
 }
 
 fn glob(pattern: &str) -> Result<globset::Glob, FilterError> {
@@ -375,11 +489,17 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FilterError::Regex(_)));
         let err = Filter::new(&Filters {
-            has_file: Some("package.json".into()),
+            set: Some("frontend".into()),
             ..filters()
         })
         .unwrap_err();
-        assert_eq!(err.to_string(), "`--has-file` is not implemented yet");
+        assert_eq!(err.to_string(), "`--set` is not implemented yet");
+        let err = Filter::new(&Filters {
+            has_files: vec!["src/[x".into()],
+            ..filters()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("--has-file"), "{err}");
     }
 
     fn entry(relative: &str, state: EntryState) -> Entry {
@@ -405,6 +525,61 @@ mod tests {
             ahead_behind: ab,
             changes,
         }
+    }
+
+    #[test]
+    fn file_matcher() {
+        let m = |patterns: &[&str]| {
+            FileMatcher::new(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let root = m(&["package.json"]);
+        assert!(root.matches("package.json"));
+        assert!(
+            !root.matches("web/package.json"),
+            "plain path: from the root"
+        );
+        let folder = m(&["./.github/workflows/"]);
+        assert!(folder.matches(".github/workflows/ci.yml"));
+        assert!(!folder.matches(".github/workflows-old/ci.yml"));
+        let glob = m(&["*.csproj"]);
+        assert!(glob.matches("App.csproj"));
+        assert!(!glob.matches("src/App.csproj"), "`*` stays in one folder");
+        let deep = m(&["**/*.csproj", "Dockerfile"]);
+        assert!(deep.matches("src/App/App.csproj"));
+        assert!(deep.matches("App.csproj"));
+        assert!(deep.matches("Dockerfile"));
+        assert!(!deep.matches("docs/readme.md"));
+    }
+
+    #[tokio::test]
+    async fn content_filters_on_a_repository() {
+        use crate::git::tests::run_git;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("r");
+        run_git(tmp.path(), &["init", "--quiet", "r"]);
+        std::fs::write(repo.join("package.json"), r#"{"lodash": "4"}"#).unwrap();
+        run_git(&repo, &["add", "."]);
+        let with = |has_files: &[&str], contains: &[&str]| {
+            Filter::new(&Filters {
+                has_files: has_files.iter().map(|p| p.to_string()).collect(),
+                contains: contains.iter().map(|p| p.to_string()).collect(),
+                ..filters()
+            })
+            .unwrap()
+        };
+        let check = async |filter: Filter| {
+            assert!(filter.needs_content() && !filter.is_empty());
+            filter.matches_content(&repo).await.unwrap()
+        };
+        assert!(check(with(&["package.json"], &[])).await);
+        assert!(!check(with(&["pom.xml"], &[])).await);
+        assert!(check(with(&["pom.xml", "package.json"], &[])).await);
+        assert!(check(with(&[], &["lodash"])).await);
+        assert!(!check(with(&[], &["react"])).await);
+        // Both flags: all must match.
+        assert!(check(with(&["package.json"], &["lodash"])).await);
+        assert!(!check(with(&["package.json"], &["react"])).await);
+        assert!(!check(with(&["pom.xml"], &["lodash"])).await);
     }
 
     #[test]

@@ -210,6 +210,45 @@ pub async fn last_commit(repo: &Path) -> Result<Option<(String, i64, String, Str
     )))
 }
 
+/// Some tracked file of the working tree matches one of the extended regexes
+/// (`git grep -q -I -E`, binary files skipped, stops at the first match).
+pub async fn grep_quiet(repo: &Path, patterns: &[String]) -> Result<bool, GitError> {
+    let mut command = git();
+    command
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo)
+        .args(["grep", "--quiet", "-I", "--extended-regexp"]);
+    for pattern in patterns {
+        command.arg("-e").arg(pattern);
+    }
+    let output = command.arg("--").output().await.map_err(spawn_error)?;
+    // Exit code 1: no match.
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(false);
+    }
+    check(&output)?;
+    Ok(true)
+}
+
+/// Tracked files (`git ls-files`), paths from the repository root.
+pub async fn ls_files(repo: &Path) -> Result<Vec<String>, GitError> {
+    let output = git()
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-files", "-z"])
+        .output()
+        .await
+        .map_err(spawn_error)?;
+    check(&output)?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// `git fetch` of the default remote, in the repository at `repo`.
 pub async fn fetch(repo: &Path) -> Result<(), GitError> {
     tracing::debug!(repo = %repo.display(), "git fetch");
@@ -465,6 +504,33 @@ pub mod tests {
             dir,
         );
         bare
+    }
+
+    #[tokio::test]
+    async fn grep_quiet_searches_tracked_text_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("r");
+        run_git(tmp.path(), &["init", "--quiet", "r"]);
+        std::fs::write(repo.join("package.json"), r#"{"lodash": "^4.17.0"}"#).unwrap();
+        std::fs::write(repo.join("data.bin"), b"\0\0needle-in-binary\0").unwrap();
+        run_git(&repo, &["add", "."]);
+        std::fs::write(repo.join("untracked.txt"), "needle-untracked").unwrap();
+        let grep = async |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            grep_quiet(&repo, &patterns).await
+        };
+        assert!(grep(&["lodash.*\\^4"]).await.unwrap());
+        assert!(!grep(&["react"]).await.unwrap());
+        assert!(grep(&["react", "lodash"]).await.unwrap(), "any pattern");
+        assert!(
+            !grep(&["needle-in-binary"]).await.unwrap(),
+            "binary skipped"
+        );
+        assert!(
+            !grep(&["needle-untracked"]).await.unwrap(),
+            "untracked ignored"
+        );
+        assert!(grep(&["(unclosed"]).await.is_err());
     }
 
     #[test]

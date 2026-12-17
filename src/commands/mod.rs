@@ -13,7 +13,7 @@ use crate::{
     auth as token, cache,
     config::LoadedConfig,
     engine::{self, Finished, Stop},
-    filter::Filter,
+    filter::{self, Filter},
     gitlab,
     local::{self, StateSlot},
     workspace::{self, CacheOptions, Entry, EntryState, Workspace},
@@ -63,6 +63,32 @@ pub async fn open_workspace(
     } else {
         None
     };
+    let mut states = states;
+    if filter.needs_content() {
+        let (results, stopped) =
+            check_content(&ws.entries, filter, loaded.config.run.timeout()).await;
+        if stopped == Some(Stop::Interrupted) {
+            bail!("interrupted while reading the repositories for the filters");
+        }
+        // Same error everywhere (e.g. invalid regex for git grep): stop.
+        let errors: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        if !errors.is_empty() && errors.len() == results.len() {
+            bail!("content filter failed: {}", errors[0]);
+        }
+        let keep: Vec<bool> = ws
+            .entries
+            .iter()
+            .zip(&results)
+            .map(|(entry, result)| match result {
+                Ok(matched) => *matched,
+                Err(err) => {
+                    tracing::warn!("cannot search {}: {err}", entry.relative_path);
+                    false
+                }
+            })
+            .collect();
+        ws.filtered_out += filter::retain_aligned(&mut ws.entries, states.as_mut(), &keep);
+    }
     if !filter.is_empty() && ws.entries.is_empty() {
         tracing::warn!(
             "no project matches the filters ({} filtered out)",
@@ -70,6 +96,47 @@ pub async fn open_workspace(
         );
     }
     Ok((ws, states))
+}
+
+/// Content filters on every entry (all on disk at this point), in parallel,
+/// aligned with `entries`. Not run (interrupted): `Ok(false)`.
+async fn check_content(
+    entries: &[Entry],
+    filter: &Filter,
+    timeout: Option<Duration>,
+) -> (Vec<Result<bool, String>>, Option<Stop>) {
+    let options = engine::Options {
+        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
+        timeout,
+        fail_fast: false,
+    };
+    let items: Vec<(usize, PathBuf)> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, e)| (index, e.path.clone()))
+        .collect();
+    let report = engine::run(
+        items,
+        options,
+        |(_, path)| {
+            let path = path.clone();
+            async move { filter.matches_content(&path).await }
+        },
+        Result::is_err,
+        |_, _, _| {},
+    )
+    .await;
+    let mut results = vec![Ok(false); entries.len()];
+    for ((index, _), finished) in report.results {
+        results[index] = match finished {
+            Finished::Done(result) => result,
+            Finished::TimedOut(limit) => Err(format!(
+                "timed out after {}",
+                engine::format_duration(limit)
+            )),
+        };
+    }
+    (results, report.stopped)
 }
 
 /// Read the local git state of the entries on disk (cloned and local-only),

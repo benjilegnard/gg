@@ -87,13 +87,13 @@ pub struct Filters {
     #[arg(long, global = true, value_name = "BRANCH")]
     pub on_branch: Option<String>,
 
-    /// Only repositories containing this file
-    #[arg(long, global = true, value_name = "PATH")]
-    pub has_file: Option<String>,
+    /// Only repositories tracking this file, repeatable (path from the repo root, a folder, or a glob like "**/*.csproj")
+    #[arg(long = "has-file", global = true, value_name = "PATH")]
+    pub has_files: Vec<String>,
 
-    /// Only repositories whose content matches this pattern
-    #[arg(long, global = true, value_name = "PATTERN")]
-    pub contains: Option<String>,
+    /// Only repositories whose tracked files match this extended regex (git grep -E), repeatable
+    #[arg(long = "contains", global = true, value_name = "PATTERN")]
+    pub contains: Vec<String>,
 
     /// Named filter set from config
     #[arg(long, global = true, value_name = "NAME")]
