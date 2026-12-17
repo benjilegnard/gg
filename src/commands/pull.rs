@@ -193,7 +193,7 @@ fn decide(branch: &str, status: &RepoStatus) -> Decision {
         Some((ahead, behind)) if ahead > 0 => Decision::Done(Outcome::Skipped(format!(
             "{branch} diverged from {upstream} ({ahead} ahead, {behind} behind)"
         ))),
-        Some((_, behind)) if status.dirty => Decision::Done(Outcome::Skipped(format!(
+        Some((_, behind)) if status.is_dirty() => Decision::Done(Outcome::Skipped(format!(
             "local changes ({} behind {upstream})",
             plural_commits(behind)
         ))),

@@ -1,21 +1,37 @@
-//! `gg status`: GitLab projects mapped to local repositories, with the local
-//! git state of cloned ones (branch, behind / ahead, local changes, last
-//! commit).
+//! `gg status`: compact table of the GitLab projects mapped to local
+//! repositories, with the local git state of cloned ones.
+//!
+//! ```text
+//!   PROJECT          BRANCH   SYNC   CHANGES  LAST COMMIT
+//! ● api-gateway      develop  ↓2     ✚1       3d  Fix token refresh
+//! ● auth-service     main     ✓               2h  Bump deps
+//! ○ admin-portal                                  (not cloned)
+//! ```
 
 use std::{
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use crate::{
-    cache,
     config::LoadedConfig,
     engine::{self, Finished},
     git::RepoStatus,
     local::{self, LocalState},
     workspace::{self, EntryState},
 };
+
+/// Long branch names are cut, so that they do not widen the whole column.
+const MAX_BRANCH_WIDTH: usize = 30;
+/// On narrow terminals, the branch column shrinks down to this width to leave
+/// room for the last column.
+const MIN_BRANCH_WIDTH: usize = 12;
+/// Room wanted for the last column (age and summary).
+const LAST_COLUMN_ROOM: usize = 20;
 
 pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCode> {
     let ws = super::open_workspace(loaded, refresh).await?;
@@ -55,144 +71,490 @@ pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCod
         });
     }
 
+    let group_folder = workspace::group_folder(&ws.group.full_path);
+    let prefix = format!("{group_folder}/");
     let now = SystemTime::now();
-    let (mut cloned, mut not_cloned, mut local_only, mut failed) = (0, 0, 0, 0);
-    for (entry, state) in ws.entries.iter().zip(&states) {
-        let line = match (&entry.state, state) {
-            (EntryState::Cloned(_), Some(Ok(state))) => {
-                cloned += 1;
-                format!("● {}  {}", entry.relative_path, describe(state, now))
-            }
-            (EntryState::Cloned(_), Some(Err(err))) => {
-                cloned += 1;
-                failed += 1;
-                format!("✗ {}  {err}", entry.relative_path)
-            }
-            // Not read: run interrupted.
-            (EntryState::Cloned(_), None) => {
-                cloned += 1;
-                format!("● {}", entry.relative_path)
-            }
-            (EntryState::NotCloned(_), _) => {
-                not_cloned += 1;
-                format!("○ {}  (not cloned)", entry.relative_path)
-            }
-            (EntryState::LocalOnly, _) => {
-                local_only += 1;
-                format!("? {}  (not on GitLab)", entry.relative_path)
-            }
-        };
-        println!("{line}");
-    }
-    println!(
-        "\n{} › {}: {cloned} cloned, {not_cloned} not cloned, {local_only} not on GitLab",
-        ws.root
-            .join(workspace::group_folder(&ws.group.full_path))
-            .display(),
+    let mut counts = Counts::default();
+    let rows: Vec<Row> = ws
+        .entries
+        .iter()
+        .zip(&states)
+        .map(|(entry, state)| {
+            let path = entry
+                .relative_path
+                .strip_prefix(&prefix)
+                .unwrap_or(&entry.relative_path);
+            counts.add(&entry.state, state.as_ref());
+            Row::new(path, &entry.state, state.as_ref(), now)
+        })
+        .collect();
+
+    let width = io::stdout()
+        .is_terminal()
+        .then(|| ratatui::crossterm::terminal::size().ok())
+        .flatten()
+        .map(|(columns, _)| usize::from(columns));
+    let footer = format!(
+        "{} ({}): {}",
         ws.group.full_path,
+        ws.root.join(group_folder).display(),
+        counts.summary()
     );
-    if failed > 0 {
-        println!("{failed} repositories could not be read.");
+    let printed = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        write_table(&mut out, &rows, width)?;
+        writeln!(out, "\n{footer}")?;
+        if counts.failed > 0 {
+            writeln!(out, "{} repositories could not be read.", counts.failed)?;
+        }
+        out.flush()
+    })();
+    match printed {
+        // `gg status | head`: stop quietly.
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(ExitCode::SUCCESS),
+        result => result?,
     }
     super::print_cache_note(&ws);
+
     Ok(if report.stopped == Some(engine::Stop::Interrupted) {
         ExitCode::from(130)
-    } else if failed > 0 {
+    } else if counts.failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     })
 }
 
-/// `main ↓2 ↑1 ✚  3 days ago`, symbols from the README legend.
-fn describe(state: &LocalState, now: SystemTime) -> String {
-    let mut out = match &state.status.branch {
-        Some(branch) => branch.clone(),
-        None => "(detached)".to_string(),
-    };
-    let symbols = symbols(&state.status);
-    if !symbols.is_empty() {
-        out.push(' ');
-        out.push_str(&symbols);
-    }
-    if let Some(commit) = &state.last_commit {
-        let time = UNIX_EPOCH + Duration::from_secs(commit.time.max(0) as u64);
-        let age = now.duration_since(time).unwrap_or_default();
-        out.push_str(&format!("  {}", cache::format_age(age)));
-    }
-    out
+/// One table line. Notes (not cloned, errors) go in the last column, which is
+/// the only one cut to the terminal width.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Row {
+    marker: &'static str,
+    path: String,
+    branch: String,
+    sync: String,
+    changes: String,
+    age: String,
+    summary: String,
 }
 
-fn symbols(status: &RepoStatus) -> String {
-    let mut parts = Vec::new();
-    match (
-        status.branch.is_some(),
-        &status.upstream,
-        status.ahead_behind,
-    ) {
-        (true, None, _) => parts.push("(no upstream)".to_string()),
-        (true, Some(upstream), None) => parts.push(format!("({upstream} gone)")),
-        (_, _, Some((ahead, behind))) => {
+impl Row {
+    fn new(
+        path: &str,
+        entry: &EntryState,
+        state: Option<&Result<LocalState, String>>,
+        now: SystemTime,
+    ) -> Row {
+        let path = path.to_string();
+        match (entry, state) {
+            (EntryState::Cloned(_), Some(Ok(state))) => {
+                let status = &state.status;
+                let (age, summary) = match &state.last_commit {
+                    Some(commit) => {
+                        let time = UNIX_EPOCH + Duration::from_secs(commit.time.max(0) as u64);
+                        let age = now.duration_since(time).unwrap_or_default();
+                        (short_age(age), commit.summary.clone())
+                    }
+                    None => (String::new(), "(no commits)".to_string()),
+                };
+                Row {
+                    marker: "●",
+                    path,
+                    branch: status.branch.as_deref().unwrap_or("(detached)").into(),
+                    sync: sync(status),
+                    changes: if status.is_dirty() {
+                        format!("✚{}", status.changes)
+                    } else {
+                        String::new()
+                    },
+                    age,
+                    summary,
+                }
+            }
+            (EntryState::Cloned(_), Some(Err(err))) => Row {
+                marker: "✗",
+                path,
+                summary: err.clone(),
+                ..Row::default()
+            },
+            // Not read: run interrupted.
+            (EntryState::Cloned(_), None) => Row {
+                marker: "●",
+                path,
+                summary: "(not read)".into(),
+                ..Row::default()
+            },
+            (EntryState::NotCloned(_), _) => Row {
+                marker: "○",
+                path,
+                summary: "(not cloned)".into(),
+                ..Row::default()
+            },
+            (EntryState::LocalOnly, _) => Row {
+                marker: "?",
+                path,
+                summary: "(not on GitLab)".into(),
+                ..Row::default()
+            },
+        }
+    }
+}
+
+/// Behind / ahead of the upstream. `✓` when up to date and clean.
+fn sync(status: &RepoStatus) -> String {
+    match (&status.branch, &status.upstream, status.ahead_behind) {
+        (None, _, _) => String::new(),
+        (Some(_), None, _) => "no upstream".into(),
+        (Some(_), Some(_), None) => "gone".into(),
+        (Some(_), Some(_), Some((0, 0))) if !status.is_dirty() => "✓".into(),
+        (Some(_), Some(_), Some((ahead, behind))) => {
+            let mut parts = Vec::new();
             if behind > 0 {
                 parts.push(format!("↓{behind}"));
             }
             if ahead > 0 {
                 parts.push(format!("↑{ahead}"));
             }
+            parts.join(" ")
         }
-        _ => {}
     }
-    if status.dirty {
-        parts.push("✚".to_string());
+}
+
+/// `now`, `12m`, `3h`, `5d`, `4mo`, `2y`.
+fn short_age(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    let days = minutes / 1440;
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        _ if days < 60 => format!("{days}d"),
+        _ if days < 365 => format!("{}mo", days / 30),
+        _ => format!("{}y", days / 365),
     }
-    if parts.is_empty() && status.ahead_behind.is_some() {
-        parts.push("✓".to_string());
+}
+
+/// Cut `text` to `width` display columns, with `…` when cut.
+fn truncate(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
     }
-    parts.join(" ")
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
+}
+
+/// Aligned columns, empty columns dropped, last column cut to `width`
+/// (terminal columns, `None` when not a terminal).
+fn write_table(out: &mut impl Write, rows: &[Row], width: Option<usize>) -> io::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    type Field = fn(&Row) -> &str;
+    let columns: [(&str, Field); 5] = [
+        ("PROJECT", |r| &r.path),
+        ("BRANCH", |r| &r.branch),
+        ("SYNC", |r| &r.sync),
+        ("CHANGES", |r| &r.changes),
+        ("LAST COMMIT", |r| &r.age),
+    ];
+    // Keep a column if any row has a value; the last one also holds notes.
+    let mut columns: Vec<(&str, Field, usize)> = columns
+        .into_iter()
+        .enumerate()
+        .filter(|(i, (_, field))| *i == 0 || *i == 4 || rows.iter().any(|r| !field(r).is_empty()))
+        .map(|(_, (title, field))| {
+            let content = rows.iter().map(|r| field(r).width()).max().unwrap_or(0);
+            (title, field, content.max(title.width()))
+        })
+        .collect();
+    // Branch column: capped, and shrunk further on narrow terminals.
+    if let Some(branch) = columns.iter().position(|(title, _, _)| *title == "BRANCH") {
+        let mut limit = MAX_BRANCH_WIDTH;
+        if let Some(width) = width {
+            let fixed: usize = 2 + columns[..columns.len() - 1]
+                .iter()
+                .map(|(_, _, w)| w + 2)
+                .sum::<usize>();
+            let over = (fixed + LAST_COLUMN_ROOM).saturating_sub(width);
+            limit = limit.min(columns[branch].2.saturating_sub(over));
+        }
+        let column = &mut columns[branch];
+        column.2 = column
+            .2
+            .min(limit.max(MIN_BRANCH_WIDTH).max(column.0.width()));
+    }
+    let (last, aligned) = columns.split_last().expect("at least two columns");
+    let age_width = rows.iter().map(|r| r.age.width()).max().unwrap_or(0);
+
+    let mut header = String::from("  ");
+    for (title, _, w) in aligned {
+        header.push_str(&pad(title, *w + 2));
+    }
+    header.push_str(last.0);
+    writeln!(out, "{}", header.trim_end())?;
+
+    for row in rows {
+        let mut line = format!("{} ", row.marker);
+        for (_, field, w) in aligned {
+            line.push_str(&pad(&truncate(field(row), *w), *w + 2));
+        }
+        let commit = match (row.age.is_empty(), row.summary.is_empty()) {
+            (true, _) => row.summary.clone(),
+            (_, true) => row.age.clone(),
+            _ => format!("{}  {}", pad(&row.age, age_width), row.summary),
+        };
+        let line = match width {
+            Some(width) => {
+                let room = width.saturating_sub(line.width()).max(10);
+                format!("{line}{}", truncate(&commit, room))
+            }
+            None => format!("{line}{commit}"),
+        };
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    cloned: usize,
+    not_cloned: usize,
+    local_only: usize,
+    failed: usize,
+    behind: usize,
+    ahead: usize,
+    dirty: usize,
+}
+
+impl Counts {
+    fn add(&mut self, entry: &EntryState, state: Option<&Result<LocalState, String>>) {
+        match entry {
+            EntryState::Cloned(_) => self.cloned += 1,
+            EntryState::NotCloned(_) => self.not_cloned += 1,
+            EntryState::LocalOnly => self.local_only += 1,
+        }
+        match state {
+            Some(Ok(state)) => {
+                let (ahead, behind) = state.status.ahead_behind.unwrap_or_default();
+                self.behind += usize::from(behind > 0);
+                self.ahead += usize::from(ahead > 0);
+                self.dirty += usize::from(state.status.is_dirty());
+            }
+            Some(Err(_)) => self.failed += 1,
+            None => {}
+        }
+    }
+
+    /// `12 cloned (2 behind, 1 with changes), 3 not cloned, 0 not on GitLab`
+    fn summary(&self) -> String {
+        let details: Vec<String> = [
+            (self.behind, "behind"),
+            (self.ahead, "ahead"),
+            (self.dirty, "with changes"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect();
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join(", "))
+        };
+        format!(
+            "{} cloned{details}, {} not cloned, {} not on GitLab",
+            self.cloned, self.not_cloned, self.local_only
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gitlab::Project;
 
-    fn status(upstream: Option<&str>, ab: Option<(u32, u32)>, dirty: bool) -> RepoStatus {
+    fn status(upstream: Option<&str>, ab: Option<(u32, u32)>, changes: u32) -> RepoStatus {
         RepoStatus {
             branch: Some("main".into()),
             upstream: upstream.map(String::from),
             ahead_behind: ab,
-            dirty,
+            changes,
+        }
+    }
+
+    fn state(status: RepoStatus, summary: &str, time: i64) -> LocalState {
+        LocalState {
+            status,
+            last_commit: Some(local::Commit {
+                short_id: "abcd1234".into(),
+                summary: summary.into(),
+                author: "me".into(),
+                time,
+            }),
+        }
+    }
+
+    fn project() -> Box<Project> {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "p", "path": "p", "path_with_namespace": "g/p",
+            "ssh_url_to_repo": "s", "http_url_to_repo": "h", "web_url": "w"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sync_column() {
+        let up = Some("origin/main");
+        assert_eq!(sync(&status(up, Some((0, 0)), 0)), "✓");
+        assert_eq!(sync(&status(up, Some((0, 0)), 2)), "");
+        assert_eq!(sync(&status(up, Some((1, 2)), 0)), "↓2 ↑1");
+        assert_eq!(sync(&status(None, None, 0)), "no upstream");
+        assert_eq!(sync(&status(up, None, 0)), "gone");
+        let mut detached = status(None, None, 0);
+        detached.branch = None;
+        assert_eq!(sync(&detached), "");
+    }
+
+    #[test]
+    fn short_ages() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(short_age(Duration::from_secs(30)), "now");
+        assert_eq!(short_age(min(12)), "12m");
+        assert_eq!(short_age(min(3 * 60)), "3h");
+        assert_eq!(short_age(min(5 * 1440)), "5d");
+        assert_eq!(short_age(min(120 * 1440)), "4mo");
+        assert_eq!(short_age(min(800 * 1440)), "2y");
+    }
+
+    #[test]
+    fn truncates_by_display_width() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("feature/very-long", 10), "feature/v…");
+        assert_eq!(truncate("日本語のブランチ", 7), "日本語…");
+    }
+
+    fn render(rows: &[Row], width: Option<usize>) -> String {
+        let mut out = Vec::new();
+        write_table(&mut out, rows, width).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn sample_rows() -> Vec<Row> {
+        let now = UNIX_EPOCH + Duration::from_secs(10 * 86_400);
+        let up = Some("origin/main");
+        let behind = Ok(state(
+            status(up, Some((0, 2)), 1),
+            "Fix token refresh",
+            7 * 86_400,
+        ));
+        let clean = Ok(state(
+            status(up, Some((0, 0)), 0),
+            "Bump deps",
+            10 * 86_400 - 7200,
+        ));
+        let failed = Err("cannot read".to_string());
+        vec![
+            Row::new(
+                "api-gateway",
+                &EntryState::Cloned(project()),
+                Some(&behind),
+                now,
+            ),
+            Row::new("auth", &EntryState::Cloned(project()), Some(&clean), now),
+            Row::new("broken", &EntryState::Cloned(project()), Some(&failed), now),
+            Row::new("admin-portal", &EntryState::NotCloned(project()), None, now),
+            Row::new("old", &EntryState::LocalOnly, None, now),
+        ]
+    }
+
+    #[test]
+    fn renders_aligned_table() {
+        let expected = [
+            "  PROJECT       BRANCH  SYNC  CHANGES  LAST COMMIT",
+            "● api-gateway   main    ↓2    ✚1       3d  Fix token refresh",
+            "● auth          main    ✓              2h  Bump deps",
+            "✗ broken                               cannot read",
+            "○ admin-portal                         (not cloned)",
+            "? old                                  (not on GitLab)",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(render(&sample_rows(), None), expected);
+    }
+
+    #[test]
+    fn cuts_last_column_to_terminal_width() {
+        let table = render(&sample_rows(), Some(50));
+        for line in table.lines() {
+            assert!(line.width() <= 50, "{line:?}");
+        }
+        assert!(table.contains("3d  Fix to…"), "{table}");
+    }
+
+    #[test]
+    fn long_branches_are_cut_and_shrink_on_narrow_terminals() {
+        let now = UNIX_EPOCH;
+        let mut long = status(Some("origin/x"), Some((0, 0)), 0);
+        long.branch = Some("feature/JIRA-4242-rework-the-whole-login-page".into());
+        let long = Ok(state(long, "Rework login", 0));
+        let rows = [Row::new(
+            "web",
+            &EntryState::Cloned(project()),
+            Some(&long),
+            now,
+        )];
+
+        let wide = render(&rows, None);
+        assert!(wide.contains("feature/JIRA-4242-rework-the-…  ✓"), "{wide}");
+        let narrow = render(&rows, Some(50));
+        assert!(narrow.contains("feature/JIR…  ✓"), "{narrow}");
+        for line in narrow.lines() {
+            assert!(line.width() <= 50, "{line:?}");
         }
     }
 
     #[test]
-    fn status_symbols() {
-        let up = Some("origin/main");
-        assert_eq!(symbols(&status(up, Some((0, 0)), false)), "✓");
-        assert_eq!(symbols(&status(up, Some((1, 2)), true)), "↓2 ↑1 ✚");
-        assert_eq!(symbols(&status(up, Some((0, 3)), false)), "↓3");
-        assert_eq!(symbols(&status(None, None, true)), "(no upstream) ✚");
-        assert_eq!(symbols(&status(up, None, false)), "(origin/main gone)");
-        let detached = RepoStatus {
-            branch: None,
-            upstream: None,
-            ahead_behind: None,
-            dirty: false,
-        };
-        assert_eq!(symbols(&detached), "");
+    fn drops_empty_columns() {
+        let now = UNIX_EPOCH;
+        let rows = [
+            Row::new("a", &EntryState::NotCloned(project()), None, now),
+            Row::new("b", &EntryState::NotCloned(project()), None, now),
+        ];
+        assert_eq!(
+            render(&rows, None),
+            "  PROJECT  LAST COMMIT\n○ a        (not cloned)\n○ b        (not cloned)\n"
+        );
     }
 
     #[test]
-    fn describes_state() {
-        let now = UNIX_EPOCH + Duration::from_secs(10 * 86_400);
-        let state = LocalState {
-            status: status(Some("origin/main"), Some((0, 2)), false),
-            last_commit: Some(local::Commit {
-                short_id: "abcd1234".into(),
-                summary: "fix".into(),
-                author: "me".into(),
-                time: 7 * 86_400,
-            }),
-        };
-        assert_eq!(describe(&state, now), "main ↓2  3 days ago");
+    fn summary_counts() {
+        let mut counts = Counts::default();
+        let up = Some("origin/main");
+        let behind = Ok(state(status(up, Some((0, 2)), 1), "x", 0));
+        let ahead = Ok(state(status(up, Some((1, 0)), 0), "x", 0));
+        counts.add(&EntryState::Cloned(project()), Some(&behind));
+        counts.add(&EntryState::Cloned(project()), Some(&ahead));
+        counts.add(&EntryState::NotCloned(project()), None);
+        assert_eq!(
+            counts.summary(),
+            "2 cloned (1 behind, 1 ahead, 1 with changes), 1 not cloned, 0 not on GitLab"
+        );
+        let mut empty = Counts::default();
+        empty.add(&EntryState::LocalOnly, None);
+        assert_eq!(empty.summary(), "0 cloned, 0 not cloned, 1 not on GitLab");
     }
 }

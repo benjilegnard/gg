@@ -110,7 +110,7 @@ pub fn read_with_gix(repo: &Path) -> Result<LocalState, LocalError> {
         _ => None,
     };
 
-    let dirty = repo.is_dirty().map_err(gix_error)?;
+    let changes = count_changes(&repo)?;
 
     let last_commit = match head_id {
         Some(id) => Some(commit_info(&repo, id)?),
@@ -122,10 +122,30 @@ pub fn read_with_gix(repo: &Path) -> Result<LocalState, LocalError> {
             branch,
             upstream,
             ahead_behind,
-            dirty,
+            changes,
         },
         last_commit,
     })
+}
+
+/// Tracked paths with changes (HEAD vs index, index vs worktree), like the
+/// entries of `git status --untracked-files=no`. A path changed in both the
+/// index and the worktree counts once; staged renames are detected as
+/// configured (`status.renames` / `diff.renames`) and count once.
+fn count_changes(repo: &gix::Repository) -> Result<u32, LocalError> {
+    let items = repo
+        .status(gix::progress::Discard)
+        .map_err(gix_error)?
+        .untracked_files(gix::status::UntrackedFiles::None)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .into_iter(Vec::new())
+        .map_err(gix_error)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for item in items {
+        paths.insert(item.map_err(gix_error)?.location().to_owned());
+    }
+    Ok(u32::try_from(paths.len()).unwrap_or(u32::MAX))
 }
 
 /// Commits reachable from `from` but not from `hidden`.
@@ -225,7 +245,7 @@ mod tests {
         let branch = state.status.branch.clone().unwrap();
         assert_eq!(state.status.upstream, Some(format!("origin/{branch}")));
         assert_eq!(state.status.ahead_behind, Some((0, 0)));
-        assert!(!state.status.dirty);
+        assert_eq!(state.status.changes, 0);
         let commit = state.last_commit.unwrap();
         assert_eq!(commit.summary, "init");
         assert_eq!(commit.short_id.len(), 8);
@@ -241,15 +261,27 @@ mod tests {
         commit_file(&f.repo, "local", "x");
         assert_eq!(f.state().await.status.ahead_behind, Some((1, 2)));
 
+        let changes = async || f.state().await.status.changes;
         // Untracked files do not count.
         fs::write(f.repo.join("untracked"), "x").unwrap();
-        assert!(!f.state().await.status.dirty);
+        assert_eq!(changes().await, 0);
+        // Same content, new mtime: not a change.
+        fs::write(f.repo.join("README"), "hello").unwrap();
+        assert_eq!(changes().await, 0);
         // Modified tracked file.
         fs::write(f.repo.join("README"), "changed").unwrap();
-        assert!(f.state().await.status.dirty);
-        // Staged only.
+        assert_eq!(changes().await, 1);
+        // Staged, then modified again: still one path.
         run_git(&f.repo, &["add", "README"]);
-        assert!(f.state().await.status.dirty);
+        assert_eq!(changes().await, 1);
+        fs::write(f.repo.join("README"), "changed again").unwrap();
+        assert_eq!(changes().await, 1);
+        // Deleted file, staged rename (counts once).
+        fs::remove_file(f.repo.join("local")).unwrap();
+        assert_eq!(changes().await, 2);
+        run_git(&f.repo, &["checkout", "--quiet", "--", "local"]);
+        run_git(&f.repo, &["mv", "local", "renamed"]);
+        assert_eq!(changes().await, 2);
     }
 
     #[tokio::test]
@@ -292,7 +324,7 @@ mod tests {
             fs::write(f.repo.join("README"), "changed").unwrap();
             let state = read(&f.repo).await.unwrap();
             assert_eq!(state, read_with_git(&f.repo).await.unwrap(), "{args:?}");
-            assert!(state.status.dirty, "{args:?}");
+            assert!(state.status.is_dirty(), "{args:?}");
         }
     }
 
@@ -305,7 +337,7 @@ mod tests {
         assert_eq!(gix, read_with_git(&repo).await.unwrap());
         assert!(gix.status.branch.is_some());
         assert_eq!(gix.last_commit, None);
-        assert!(!gix.status.dirty);
+        assert_eq!(gix.status.changes, 0);
     }
 
     #[tokio::test]

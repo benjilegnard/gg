@@ -33,6 +33,7 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-width = "0.2"
 
 [dev-dependencies]
 flate2 = "1.1.11"

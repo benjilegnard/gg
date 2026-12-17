@@ -27,7 +27,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 ## 2. Status & filtering
 
 - [x] Local git state via `gix` / `git2`: branch, ahead/behind, dirty, last commit (`gix`, falls back to the `git` binary; used by `gg pull` and `gg status`)
-- [ ] `gg status`: compact table output
+- [x] `gg status`: compact table output (project, branch, sync, changes count, last commit age + summary; fits the terminal width; pipeline column comes with the GitLab pipeline item)
 - [ ] Filters: group path glob, name regex, gitlab topics
 - [ ] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch`
 - [ ] Content filters: `--has-file`, `--contains`

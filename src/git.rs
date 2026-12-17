@@ -233,9 +233,16 @@ pub struct RepoStatus {
     /// Commits (ahead, behind) the upstream, `None` without upstream or when
     /// the upstream branch is gone.
     pub ahead_behind: Option<(u32, u32)>,
-    /// Tracked files are modified, staged, or in conflict (untracked files
-    /// are not counted).
-    pub dirty: bool,
+    /// Number of tracked files modified, staged, or in conflict (untracked
+    /// files are not counted). A staged rename counts once.
+    pub changes: u32,
+}
+
+impl RepoStatus {
+    /// Some tracked files have local changes.
+    pub fn is_dirty(&self) -> bool {
+        self.changes > 0
+    }
 }
 
 /// Read the local state (no network): branch, upstream, ahead / behind, dirty.
@@ -262,7 +269,7 @@ fn parse_status(porcelain: &str) -> RepoStatus {
         branch: None,
         upstream: None,
         ahead_behind: None,
-        dirty: false,
+        changes: 0,
     };
     for line in porcelain.lines() {
         if let Some(head) = line.strip_prefix("# branch.head ") {
@@ -277,7 +284,7 @@ fn parse_status(porcelain: &str) -> RepoStatus {
                 status.ahead_behind = Some((ahead, behind));
             }
         } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
-            status.dirty = true;
+            status.changes += 1;
         }
     }
     status
@@ -563,13 +570,13 @@ pub mod tests {
                 branch: Some("main".into()),
                 upstream: Some("origin/main".into()),
                 ahead_behind: Some((1, 2)),
-                dirty: false,
+                changes: 0,
             }
         );
         let detached = "# branch.oid abc\n# branch.head (detached)\n1 .M N... 100644 100644 100644 a b f.txt\n";
         let status = parse_status(detached);
         assert_eq!(status.branch, None);
-        assert!(status.dirty);
+        assert_eq!(status.changes, 1);
         // Upstream configured but gone: no `branch.ab` line.
         let gone = "# branch.head feat\n# branch.upstream origin/feat\n";
         assert_eq!(parse_status(gone).ahead_behind, None);

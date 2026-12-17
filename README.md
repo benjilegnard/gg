@@ -15,7 +15,7 @@ gg                    # (or gg ui) launch tui by default
 gg checkout           # initial recursive clone of the root group (--depth N, --clone-filter SPEC)
 gg sync               # synchronize gitlab groups with folder hierarchy (new / moved / renamed / deleted repos)
 gg pull               # fetch and fast-forward the checked out branch (skips dirty / diverged repos)
-gg status             # compact table: branch, ahead/behind, dirty, last commit, pipeline
+gg status             # compact table: branch, behind/ahead, changed files, last commit (pipeline later)
 gg run --command=""   # run a process in every repo
 gg change ...         # branch → change → commit → push → open MR, across many repos
 gg mr                 # track / rebase / merge / close MRs of a change campaign
