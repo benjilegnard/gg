@@ -14,7 +14,7 @@ See [ROADMAP.md](ROADMAP.md) for implementation status.
 gg                    # (or gg ui) launch tui by default
 gg checkout           # initial recursive clone of the root group
 gg sync               # synchronize gitlab groups with folder hierarchy (new / moved / renamed / deleted repos)
-gg pull               # fetch and fast-forward pull main branch (skips dirty / diverged repos)
+gg pull               # fetch and fast-forward the checked out branch (skips dirty / diverged repos)
 gg status             # compact table: branch, ahead/behind, dirty, last commit, pipeline
 gg run --command=""   # run a process in every repo
 gg change ...         # branch → change → commit → push → open MR, across many repos

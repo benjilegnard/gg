@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod checkout;
+pub mod pull;
 pub mod status;
 
 use crate::{

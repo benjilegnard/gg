@@ -12,7 +12,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
 };
 
 use crate::{
@@ -138,27 +137,12 @@ fn repo_result(job: &Job, outcome: &TaskOutcome<Outcome>) -> RepoResult {
         relative_path: job.relative_path.clone(),
         outcome: match outcome {
             TaskOutcome::Done(outcome) => outcome.clone(),
-            TaskOutcome::TimedOut(limit) => {
-                Outcome::Failed(format!("timed out after {}", format_duration(*limit)))
-            }
+            TaskOutcome::TimedOut(limit) => Outcome::Failed(format!(
+                "timed out after {}",
+                engine::format_duration(*limit)
+            )),
         },
     }
-}
-
-/// `90s`, `10m`, `1h30m`...
-fn format_duration(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    let mut out = String::new();
-    for (value, unit) in [(h, "h"), (m, "m"), (s, "s")] {
-        if value > 0 {
-            out.push_str(&format!("{value}{unit}"));
-        }
-    }
-    if out.is_empty() {
-        out = format!("{}ms", duration.as_millis());
-    }
-    out
 }
 
 fn clone_url(project: &Project, protocol: CloneProtocol) -> &str {
@@ -240,6 +224,7 @@ mod tests {
     use super::*;
     use crate::git::tests::bare_repo;
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn project(ssh: &str, http: &str) -> Project {
@@ -352,14 +337,6 @@ mod tests {
         assert!(!ws.join("g/a").exists());
         let discovered = crate::workspace::discover(&ws, "g").unwrap();
         assert!(discovered.repos.is_empty());
-    }
-
-    #[test]
-    fn formats_durations() {
-        assert_eq!(format_duration(Duration::from_secs(600)), "10m");
-        assert_eq!(format_duration(Duration::from_secs(5400)), "1h30m");
-        assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
-        assert_eq!(format_duration(Duration::from_millis(5)), "5ms");
     }
 
     #[tokio::test]

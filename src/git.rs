@@ -108,13 +108,86 @@ pub async fn clone(url: &str, dest: &Path) -> Result<(), GitError> {
 }
 
 /// `git fetch` of the default remote, in the repository at `repo`.
-// Used by `gg pull` (next roadmap item).
-#[allow(dead_code)]
 pub async fn fetch(repo: &Path) -> Result<(), GitError> {
     tracing::debug!(repo = %repo.display(), "git fetch");
     let output = network_git(Some(repo))
         .await
         .args(["fetch", "--quiet"])
+        .stdout(Stdio::null())
+        .output()
+        .await
+        .map_err(spawn_error)?;
+    check(&output)
+}
+
+/// Local state of a repository's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoStatus {
+    /// Checked out branch, `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// Upstream branch (e.g. `origin/main`), `None` when not configured.
+    pub upstream: Option<String>,
+    /// Commits (ahead, behind) the upstream, `None` without upstream or when
+    /// the upstream branch is gone.
+    pub ahead_behind: Option<(u32, u32)>,
+    /// Tracked files are modified, staged, or in conflict (untracked files
+    /// are not counted).
+    pub dirty: bool,
+}
+
+/// Read the local state (no network): branch, upstream, ahead / behind, dirty.
+pub async fn status(repo: &Path) -> Result<RepoStatus, GitError> {
+    let output = git()
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=no",
+        ])
+        .output()
+        .await
+        .map_err(spawn_error)?;
+    check(&output)?;
+    Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn parse_status(porcelain: &str) -> RepoStatus {
+    let mut status = RepoStatus {
+        branch: None,
+        upstream: None,
+        ahead_behind: None,
+        dirty: false,
+    };
+    for line in porcelain.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            status.branch = (head != "(detached)").then(|| head.to_string());
+        } else if let Some(upstream) = line.strip_prefix("# branch.upstream ") {
+            status.upstream = Some(upstream.to_string());
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            let ahead = parts.next().and_then(|a| a.strip_prefix('+')?.parse().ok());
+            let behind = parts.next().and_then(|b| b.strip_prefix('-')?.parse().ok());
+            if let (Some(ahead), Some(behind)) = (ahead, behind) {
+                status.ahead_behind = Some((ahead, behind));
+            }
+        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            status.dirty = true;
+        }
+    }
+    status
+}
+
+/// Fast-forward the checked out branch to its upstream (no network). Fails
+/// when a fast-forward is not possible.
+pub async fn merge_ff_only(repo: &Path) -> Result<(), GitError> {
+    tracing::debug!(repo = %repo.display(), "git merge --ff-only");
+    let output = git()
+        .arg("-C")
+        .arg(repo)
+        .args(["merge", "--ff-only", "--quiet", "@{upstream}"])
         .stdout(Stdio::null())
         .output()
         .await
@@ -216,24 +289,55 @@ pub mod tests {
     use std::process::Command as StdCommand;
     use tempfile::TempDir;
 
+    /// Run git in `dir`, ignoring the developer's config (commit signing,
+    /// hooks...). Panics on failure, returns trimmed stdout.
+    pub fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = StdCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Commit `file` in a working copy (`run_git` env).
+    pub fn commit_file(repo: &Path, file: &str, content: &str) {
+        std::fs::write(repo.join(file), content).unwrap();
+        run_git(repo, &["add", file]);
+        run_git(repo, &["commit", "--quiet", "-m", file]);
+    }
+
+    /// Push a new commit adding `file` to the bare repository `bare`, from a
+    /// scratch clone in `scratch`. Returns the new commit id.
+    pub fn push_commit(bare: &Path, scratch: &Path, file: &str) -> String {
+        let work = scratch.join(format!("push-{file}"));
+        run_git(
+            scratch,
+            &[
+                "clone",
+                "--quiet",
+                bare.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        commit_file(&work, file, file);
+        run_git(&work, &["push", "--quiet"]);
+        run_git(&work, &["rev-parse", "HEAD"])
+    }
+
     /// Create a bare repository with one commit, returns its path.
     pub fn bare_repo(dir: &Path, name: &str) -> std::path::PathBuf {
         let work = dir.join(format!("{name}-work"));
         let bare = dir.join(format!("{name}.git"));
         let run = |args: &[&str], cwd: &Path| {
-            let status = StdCommand::new("git")
-                .args(args)
-                .current_dir(cwd)
-                // Ignore the developer's config (commit signing, hooks...).
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .output()
-                .unwrap();
-            assert!(status.status.success(), "git {args:?}: {status:?}");
+            run_git(cwd, args);
         };
         std::fs::create_dir_all(&work).unwrap();
         run(&["init", "--quiet"], &work);
@@ -251,6 +355,27 @@ pub mod tests {
             dir,
         );
         bare
+    }
+
+    #[test]
+    fn parses_status() {
+        let clean = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +1 -2\n";
+        assert_eq!(
+            parse_status(clean),
+            RepoStatus {
+                branch: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                ahead_behind: Some((1, 2)),
+                dirty: false,
+            }
+        );
+        let detached = "# branch.oid abc\n# branch.head (detached)\n1 .M N... 100644 100644 100644 a b f.txt\n";
+        let status = parse_status(detached);
+        assert_eq!(status.branch, None);
+        assert!(status.dirty);
+        // Upstream configured but gone: no `branch.ab` line.
+        let gone = "# branch.head feat\n# branch.upstream origin/feat\n";
+        assert_eq!(parse_status(gone).ahead_behind, None);
     }
 
     #[tokio::test]

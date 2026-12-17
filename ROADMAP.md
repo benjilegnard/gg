@@ -19,7 +19,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] `gg checkout`: recursive clone of the root group into a matching folder hierarchy (sequential, `[clone] protocol`)
 - [x] Parallel execution engine with concurrency limit (`--jobs`, `[run] jobs` default 8), per-repo timeout (`[run] timeout` default 10m)
 - [x] Shell out to `git` for network ops (keeps users' SSH / credential setup working): `clone`, `fetch`, non-interactive SSH (`BatchMode`, user SSH command kept), failure hints
-- [ ] `gg pull`: fetch + fast-forward only, skip dirty / diverged repos with a reason
+- [x] `gg pull`: fetch + fast-forward only, skip dirty / diverged repos with a reason (checked out branch; detached / no upstream / gone upstream skipped too)
 - [ ] End-of-run summary (`ok / failed / skipped`), never abort on single failure, `--fail-fast`
 - [ ] Shallow / partial clone options (`--depth`, `--filter=blob:none`)
 - [x] Skip archived projects by default (listing uses `archived=false`; no `--include-archived` flag yet)
