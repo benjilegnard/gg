@@ -16,7 +16,7 @@ use std::{
 
 use crate::{
     config::{CloneProtocol, LoadedConfig},
-    engine::{self, Progress, TaskOutcome},
+    engine::{self, Finished, Progress, Report},
     git,
     gitlab::Project,
     workspace::{Entry, EntryState},
@@ -36,17 +36,10 @@ pub struct RepoResult {
     pub outcome: Outcome,
 }
 
-pub async fn run(
-    loaded: &LoadedConfig,
-    refresh: bool,
-    jobs: Option<u16>,
-) -> anyhow::Result<ExitCode> {
+pub async fn run(loaded: &LoadedConfig, args: super::RunArgs) -> anyhow::Result<ExitCode> {
     git::version().await?;
-    let ws = super::open_workspace(loaded, refresh).await?;
-    let options = engine::Options {
-        jobs: jobs.map_or(loaded.config.run.jobs, usize::from),
-        timeout: loaded.config.run.timeout(),
-    };
+    let ws = super::open_workspace(loaded, args.refresh).await?;
+    let options = args.engine_options(loaded);
     tracing::debug!(?options, "checkout");
 
     let already = ws
@@ -55,7 +48,7 @@ pub async fn run(
         .filter(|e| matches!(e.state, EntryState::Cloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
-    let results = clone_missing(
+    let report = clone_missing(
         &ws.entries,
         loaded.config.clone.protocol,
         options,
@@ -70,24 +63,29 @@ pub async fn run(
     )
     .await;
 
+    if report.results.is_empty() && report.stopped.is_none() {
+        println!("Nothing to clone: all {already} projects are already cloned.");
+        super::print_cache_note(&ws);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let results = &report.results;
     let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.outcome)).count();
     let cloned = count(|o| matches!(o, Outcome::Cloned));
-    let failed = count(|o| matches!(o, Outcome::Failed(_)));
     let skipped = count(|o| matches!(o, Outcome::Skipped(_)));
-
-    if results.is_empty() {
-        println!("Nothing to clone: all {already} projects are already cloned.");
-    } else {
-        println!(
-            "\n{cloned} cloned, {failed} failed, {skipped} skipped ({already} already cloned)"
-        );
-    }
+    let failures: Vec<(&str, &str)> = results
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            Outcome::Failed(reason) => Some((r.relative_path.as_str(), reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    let counts = format!(
+        "{cloned} cloned, {} failed, {skipped} skipped ({already} already cloned)",
+        failures.len()
+    );
+    let code = super::print_summary(&report, &counts, &failures);
     super::print_cache_note(&ws);
-    Ok(if failed > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(code)
 }
 
 /// A clone to do.
@@ -104,7 +102,7 @@ pub async fn clone_missing(
     protocol: CloneProtocol,
     options: engine::Options,
     mut on_result: impl FnMut(Progress, &RepoResult),
-) -> Vec<RepoResult> {
+) -> Report<RepoResult> {
     let jobs: Vec<Job> = entries
         .iter()
         .filter_map(|entry| match &entry.state {
@@ -124,20 +122,19 @@ pub async fn clone_missing(
             let (dest, url) = (job.dest.clone(), job.url.clone());
             async move { clone_one(&dest, &url).await }
         },
-        |progress, job, outcome| on_result(progress, &repo_result(job, outcome)),
+        |outcome| matches!(outcome, Outcome::Failed(_)),
+        |progress, job, finished| on_result(progress, &repo_result(job, finished)),
     )
     .await
-    .iter()
-    .map(|(job, outcome)| repo_result(job, outcome))
-    .collect()
+    .map(|(job, finished)| repo_result(&job, &finished))
 }
 
-fn repo_result(job: &Job, outcome: &TaskOutcome<Outcome>) -> RepoResult {
+fn repo_result(job: &Job, finished: &Finished<Outcome>) -> RepoResult {
     RepoResult {
         relative_path: job.relative_path.clone(),
-        outcome: match outcome {
-            TaskOutcome::Done(outcome) => outcome.clone(),
-            TaskOutcome::TimedOut(limit) => Outcome::Failed(format!(
+        outcome: match finished {
+            Finished::Done(outcome) => outcome.clone(),
+            Finished::TimedOut(limit) => Outcome::Failed(format!(
                 "timed out after {}",
                 engine::format_duration(*limit)
             )),
@@ -247,6 +244,7 @@ mod tests {
     const PARALLEL: engine::Options = engine::Options {
         jobs: 4,
         timeout: None,
+        fail_fast: false,
     };
 
     fn outcomes(results: &[RepoResult]) -> Vec<(&str, &Outcome)> {
@@ -285,7 +283,8 @@ mod tests {
         let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |p, _| {
             progress.push((p.done, p.total));
         })
-        .await;
+        .await
+        .results;
 
         assert_eq!(progress, [(1, 4), (2, 4), (3, 4), (4, 4)]);
         let outcomes = outcomes(&results);
@@ -305,6 +304,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fail_fast_stops_after_first_failure() {
+        let tmp = TempDir::new().unwrap();
+        let good = bare_repo(&tmp.path().join("remote"), "good");
+        let good = good.to_str().unwrap();
+        let ws = tmp.path().join("ws");
+        let entries = [
+            not_cloned(&ws, "g/broken", "/nowhere/missing.git"),
+            not_cloned(&ws, "g/a", good),
+            not_cloned(&ws, "g/b", good),
+        ];
+        let options = engine::Options {
+            jobs: 1,
+            timeout: None,
+            fail_fast: true,
+        };
+        let report = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {}).await;
+        assert_eq!(report.stopped, Some(engine::Stop::FailFast));
+        assert_eq!(report.not_run, 2);
+        assert_eq!(report.results.len(), 1);
+        assert!(!ws.join("g/a").exists());
+    }
+
+    #[tokio::test]
     async fn removes_leftover_temporary_folder() {
         let tmp = TempDir::new().unwrap();
         let good = bare_repo(&tmp.path().join("remote"), "good");
@@ -313,7 +335,9 @@ mod tests {
         fs::create_dir_all(leftover.join(".git")).unwrap();
 
         let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {}).await;
+        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {})
+            .await
+            .results;
         assert_eq!(results[0].outcome, Outcome::Cloned);
         assert!(ws.join("g/a/README").is_file());
         assert!(!leftover.exists());
@@ -327,9 +351,12 @@ mod tests {
         let options = engine::Options {
             jobs: 1,
             timeout: Some(Duration::from_millis(1)),
+            fail_fast: false,
         };
         let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {}).await;
+        let results = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {})
+            .await
+            .results;
         assert_eq!(
             results[0].outcome,
             Outcome::Failed("timed out after 1ms".into())
@@ -349,7 +376,8 @@ mod tests {
             PARALLEL,
             |_, _| {},
         )
-        .await;
+        .await
+        .results;
         assert!(matches!(&results[0].outcome, Outcome::Skipped(m) if m.contains("file")));
     }
 
@@ -370,7 +398,8 @@ mod tests {
         let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {
             panic!("no callback expected")
         })
-        .await;
+        .await
+        .results;
         assert!(results.is_empty());
     }
 }

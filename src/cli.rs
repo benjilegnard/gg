@@ -30,6 +30,10 @@ pub struct GlobalArgs {
     #[arg(short, long, global = true, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub jobs: Option<u16>,
 
+    /// Stop starting new repositories after the first failure
+    #[arg(long, global = true)]
+    pub fail_fast: bool,
+
     /// Fetch the GitLab group tree again instead of using the local cache
     #[arg(long, global = true)]
     pub refresh: bool,
@@ -199,6 +203,7 @@ mod tests {
         assert_eq!(cli.global.config, None);
         assert_eq!(cli.global.verbose, 0);
         assert!(!cli.global.refresh);
+        assert!(!cli.global.fail_fast);
     }
 
     #[test]

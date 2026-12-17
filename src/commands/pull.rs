@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     config::LoadedConfig,
-    engine::{self, Progress, TaskOutcome},
+    engine::{self, Finished, Progress, Report},
     git::{self, RepoStatus},
     workspace::{Entry, EntryState},
 };
@@ -38,17 +38,10 @@ pub struct RepoResult {
     pub outcome: Outcome,
 }
 
-pub async fn run(
-    loaded: &LoadedConfig,
-    refresh: bool,
-    jobs: Option<u16>,
-) -> anyhow::Result<ExitCode> {
+pub async fn run(loaded: &LoadedConfig, args: super::RunArgs) -> anyhow::Result<ExitCode> {
     git::version().await?;
-    let ws = super::open_workspace(loaded, refresh).await?;
-    let options = engine::Options {
-        jobs: jobs.map_or(loaded.config.run.jobs, usize::from),
-        timeout: loaded.config.run.timeout(),
-    };
+    let ws = super::open_workspace(loaded, args.refresh).await?;
+    let options = args.engine_options(loaded);
 
     let not_cloned = ws
         .entries
@@ -56,7 +49,7 @@ pub async fn run(
         .filter(|e| matches!(e.state, EntryState::NotCloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
-    let results = pull_all(&ws.entries, options, |progress, result| {
+    let report = pull_all(&ws.entries, options, |progress, result| {
         // Up to date repositories are the common case: only show the others.
         let line = match &result.outcome {
             Outcome::UpToDate => return,
@@ -71,31 +64,35 @@ pub async fn run(
     })
     .await;
 
+    if report.results.is_empty() && report.stopped.is_none() {
+        println!(
+            "Nothing to pull: no cloned repository ({not_cloned} not cloned, see `gg checkout`)."
+        );
+        super::print_cache_note(&ws);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let results = &report.results;
     let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.outcome)).count();
     let updated = count(|o| matches!(o, Outcome::Updated { .. }));
     let up_to_date = count(|o| matches!(o, Outcome::UpToDate));
     let skipped = count(|o| matches!(o, Outcome::Skipped(_)));
-    let failed = count(|o| matches!(o, Outcome::Failed(_)));
-
-    if results.is_empty() {
-        println!(
-            "Nothing to pull: no cloned repository ({not_cloned} not cloned, see `gg checkout`)."
-        );
-    } else {
-        let mut summary = format!(
-            "{updated} updated, {up_to_date} up to date, {skipped} skipped, {failed} failed"
-        );
-        if not_cloned > 0 {
-            summary.push_str(&format!(" ({not_cloned} not cloned, see `gg checkout`)"));
-        }
-        println!("\n{summary}");
+    let failures: Vec<(&str, &str)> = results
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            Outcome::Failed(reason) => Some((r.relative_path.as_str(), reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut counts = format!(
+        "{updated} updated, {up_to_date} up to date, {skipped} skipped, {} failed",
+        failures.len()
+    );
+    if not_cloned > 0 {
+        counts.push_str(&format!(" ({not_cloned} not cloned, see `gg checkout`)"));
     }
+    let code = super::print_summary(&report, &counts, &failures);
     super::print_cache_note(&ws);
-    Ok(if failed > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(code)
 }
 
 struct Job {
@@ -109,7 +106,7 @@ pub async fn pull_all(
     entries: &[Entry],
     options: engine::Options,
     mut on_result: impl FnMut(Progress, &RepoResult),
-) -> Vec<RepoResult> {
+) -> Report<RepoResult> {
     let jobs: Vec<Job> = entries
         .iter()
         .filter(|entry| matches!(entry.state, EntryState::Cloned(_)))
@@ -126,20 +123,19 @@ pub async fn pull_all(
             let path = job.path.clone();
             async move { pull_one(&path).await }
         },
-        |progress, job, outcome| on_result(progress, &repo_result(job, outcome)),
+        |outcome| matches!(outcome, Outcome::Failed(_)),
+        |progress, job, finished| on_result(progress, &repo_result(job, finished)),
     )
     .await
-    .iter()
-    .map(|(job, outcome)| repo_result(job, outcome))
-    .collect()
+    .map(|(job, finished)| repo_result(&job, &finished))
 }
 
-fn repo_result(job: &Job, outcome: &TaskOutcome<Outcome>) -> RepoResult {
+fn repo_result(job: &Job, finished: &Finished<Outcome>) -> RepoResult {
     RepoResult {
         relative_path: job.relative_path.clone(),
-        outcome: match outcome {
-            TaskOutcome::Done(outcome) => outcome.clone(),
-            TaskOutcome::TimedOut(limit) => Outcome::Failed(format!(
+        outcome: match finished {
+            Finished::Done(outcome) => outcome.clone(),
+            Finished::TimedOut(limit) => Outcome::Failed(format!(
                 "timed out after {}",
                 engine::format_duration(*limit)
             )),
@@ -214,6 +210,7 @@ mod tests {
     const OPTIONS: engine::Options = engine::Options {
         jobs: 4,
         timeout: None,
+        fail_fast: false,
     };
 
     /// A bare remote and a clone of it in `<tmp>/ws/g/<name>`.
@@ -350,7 +347,7 @@ mod tests {
             entry("g/local", Path::new("/nowhere"), EntryState::LocalOnly),
         ];
         let mut calls = 0;
-        let results = pull_all(&entries, OPTIONS, |_, _| calls += 1).await;
+        let results = pull_all(&entries, OPTIONS, |_, _| calls += 1).await.results;
         assert_eq!(calls, 2);
         let summary: Vec<_> = results
             .iter()

@@ -29,7 +29,8 @@ gg auth login         # store the gitlab token in the system keyring (also: logo
 ### Parallel & robust
 
 - Parallel execution with a concurrency limit (`--jobs 8`)
-- Never stops on a single failure: end-of-run summary (`142 ok, 3 failed, 5 skipped`), `--fail-fast` opt-in
+- Never stops on a single failure: end-of-run summary (`142 ok, 3 failed, 5 skipped`) with the failures listed again, `--fail-fast` opt-in
+- Ctrl-C finishes the running repos and prints the summary, a second Ctrl-C quits immediately
 - Per-repo timeouts, retries on network errors
 - Last run results are persisted: `gg run --only-failed` to retry
 - Per-repo logs, `--output json` for scripting

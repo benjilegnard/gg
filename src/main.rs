@@ -45,11 +45,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
     let loaded = config::load(cli.global.config.as_deref())?;
     let refresh = cli.global.refresh;
+    let run_args = commands::RunArgs {
+        refresh,
+        jobs: cli.global.jobs,
+        fail_fast: cli.global.fail_fast,
+    };
     match command {
         Command::Auth { action } => commands::auth::run(&action, &loaded).await,
         Command::Status => commands::status::run(&loaded, refresh).await,
-        Command::Checkout => commands::checkout::run(&loaded, refresh, cli.global.jobs).await,
-        Command::Pull => commands::pull::run(&loaded, refresh, cli.global.jobs).await,
+        Command::Checkout => commands::checkout::run(&loaded, run_args).await,
+        Command::Pull => commands::pull::run(&loaded, run_args).await,
         command => bail!("`{}` is not implemented yet", command.name()),
     }
 }
