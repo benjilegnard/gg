@@ -91,6 +91,23 @@ Requires Rust 1.89 or later.
 cargo install gitlab-groups   # installs the `gg` binary
 ```
 
+### If `gg` is already an alias
+
+Some shell setups already define `gg`: the oh-my-zsh `git` plugin has `alias gg='git gui citool'`, and you may have your own. Check what `gg` runs:
+
+```bash
+type gg    # "alias for ..." (zsh) or "aliased to ..." (bash): the binary is hidden
+```
+
+Remove the alias in your shell config, **after** the line that defines it (for oh-my-zsh, after `source $ZSH/oh-my-zsh.sh`):
+
+```bash
+# ~/.zshrc or ~/.bashrc
+unalias gg 2>/dev/null
+```
+
+Then reload with `exec zsh` (or `exec bash`). To bypass the alias once without changing your config, run `command gg` or `\gg`.
+
 ## Configuration
 
 The workspace config is `gg.toml` (or `.gg.toml` if you prefer it hidden), at the root of the folder tree. `gg` searches for it upward from the current directory, then falls back to `~/.config/gg/config.toml`. Use `--config <path>` to point to another file.
