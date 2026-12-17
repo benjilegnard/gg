@@ -4,6 +4,10 @@
 //! current directory. If none is found, the global config is used:
 //! `$XDG_CONFIG_HOME/gg/config.toml` (or `~/.config/gg/config.toml`).
 //! An explicit path (`--config`) skips the search.
+//!
+//! The workspace root (the folder matching the root group) is the folder of
+//! the config file, unless `root` is set. The global config has no default
+//! root: it must set `root`.
 
 use std::{
     fs,
@@ -41,6 +45,11 @@ pub enum ConfigError {
     },
     #[error("invalid config {}: {message}", path.display())]
     Invalid { path: PathBuf, message: String },
+    #[error(
+        "no workspace root: set `root = \"/path/to/workspace\"` in {}, or create a gg.toml in the workspace folder",
+        path.display()
+    )]
+    NoRoot { path: PathBuf },
 }
 
 /// Content of a config file.
@@ -48,6 +57,10 @@ pub enum ConfigError {
 /// Unknown keys are ignored, so a config written for a newer version still loads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Config {
+    /// Workspace root folder. `~` is expanded, a relative path starts from the
+    /// config file folder. Defaults to the config file folder.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
     pub gitlab: GitlabConfig,
 }
 
@@ -62,8 +75,20 @@ pub struct GitlabConfig {
 /// A config together with the file it was read from.
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
+    /// Absolute path of the config file.
     pub path: PathBuf,
     pub config: Config,
+    /// Resolved workspace root, `None` for a global config without `root`.
+    root: Option<PathBuf>,
+}
+
+impl LoadedConfig {
+    /// The workspace root folder (matching the root group).
+    pub fn workspace_root(&self) -> Result<&Path, ConfigError> {
+        self.root.as_deref().ok_or_else(|| ConfigError::NoRoot {
+            path: self.path.clone(),
+        })
+    }
 }
 
 impl Config {
@@ -112,31 +137,67 @@ impl Config {
 
 /// Load the config from `explicit` if given, otherwise search for it.
 pub fn load(explicit: Option<&Path>) -> Result<LoadedConfig, ConfigError> {
-    let path = match explicit {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let cwd = std::env::current_dir().map_err(|source| ConfigError::Read {
-                path: PathBuf::from("."),
-                source,
-            })?;
-            let global = global_config_file();
-            find(&cwd, global.as_deref()).ok_or(ConfigError::NotFound { start: cwd, global })?
-        }
-    };
-    load_file(&path)
-}
-
-/// Read and parse a config file.
-pub fn load_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
-    let content = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
+    if let Some(path) = explicit {
+        return load_file(path, false);
+    }
+    let cwd = std::env::current_dir().map_err(|source| ConfigError::Read {
+        path: PathBuf::from("."),
         source,
     })?;
-    let config = Config::parse(&content, path)?;
-    Ok(LoadedConfig {
+    let global = global_config_file();
+    let path = find(&cwd, global.as_deref()).ok_or_else(|| ConfigError::NotFound {
+        start: cwd,
+        global: global.clone(),
+    })?;
+    let is_global = global.as_deref() == Some(path.as_path());
+    load_file(&path, is_global)
+}
+
+/// Read and parse a config file. A global config gets no default root.
+pub fn load_file(path: &Path, is_global: bool) -> Result<LoadedConfig, ConfigError> {
+    let read_error = |source| ConfigError::Read {
         path: path.to_path_buf(),
-        config,
-    })
+        source,
+    };
+    let path = std::path::absolute(path).map_err(read_error)?;
+    let content = fs::read_to_string(&path).map_err(read_error)?;
+    let config = Config::parse(&content, &path)?;
+    let root = resolve_root(
+        config.root.as_deref(),
+        &path,
+        is_global,
+        home_dir().as_deref(),
+    );
+    Ok(LoadedConfig { path, config, root })
+}
+
+/// Workspace root: `root` from config (relative to the config folder, `~`
+/// expanded), else the config folder, except for a global config.
+fn resolve_root(
+    root: Option<&Path>,
+    config_path: &Path,
+    is_global: bool,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let config_dir = config_path.parent()?;
+    match root {
+        Some(root) => {
+            let root = match (root.strip_prefix("~"), home) {
+                (Ok(rest), Some(home)) => home.join(rest),
+                _ => root.to_path_buf(),
+            };
+            // `join` keeps `root` as is when it is absolute.
+            Some(config_dir.join(root))
+        }
+        None if is_global => None,
+        None => Some(config_dir.to_path_buf()),
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Find a workspace config in `start` or its ancestors, then fall back to `global_file`.
@@ -150,10 +211,10 @@ pub fn find(start: &Path, global_file: Option<&Path>) -> Option<PathBuf> {
 
 /// `$XDG_CONFIG_HOME/gg/config.toml`, or `~/.config/gg/config.toml`.
 fn global_config_file() -> Option<PathBuf> {
-    let non_empty = |var| std::env::var_os(var).filter(|v| !v.is_empty());
-    non_empty("XDG_CONFIG_HOME")
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| home_dir().map(|home| home.join(".config")))
         .map(|dir| dir.join("gg").join(GLOBAL_FILE_NAME))
 }
 
@@ -277,7 +338,7 @@ mod tests {
     #[test]
     fn load_file_reports_missing_file() {
         let tmp = TempDir::new().unwrap();
-        let err = load_file(&tmp.path().join("nope.toml")).unwrap_err();
+        let err = load_file(&tmp.path().join("nope.toml"), false).unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }), "{err}");
     }
 
@@ -285,8 +346,36 @@ mod tests {
     fn load_file_reads_config() {
         let tmp = TempDir::new().unwrap();
         let path = write_config(tmp.path());
-        let loaded = load_file(&path).unwrap();
+        let loaded = load_file(&path, false).unwrap();
         assert_eq!(loaded.path, path);
         assert_eq!(loaded.config.gitlab.group, "groupA/groupB");
+        assert_eq!(loaded.workspace_root().unwrap(), tmp.path());
+    }
+
+    #[test]
+    fn global_config_needs_explicit_root() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_config_named(tmp.path(), GLOBAL_FILE_NAME);
+        let loaded = load_file(&path, true).unwrap();
+        let err = loaded.workspace_root().unwrap_err();
+        assert!(matches!(err, ConfigError::NoRoot { .. }), "{err}");
+    }
+
+    #[test]
+    fn resolves_root() {
+        let config = Path::new("/etc/gg/config.toml");
+        let home = Some(Path::new("/home/me"));
+        let resolve = |root: Option<&str>, is_global| {
+            resolve_root(root.map(Path::new), config, is_global, home)
+        };
+        assert_eq!(resolve(None, false), Some("/etc/gg".into()));
+        assert_eq!(resolve(None, true), None);
+        assert_eq!(resolve(Some("/srv/work"), true), Some("/srv/work".into()));
+        assert_eq!(resolve(Some("~/work"), true), Some("/home/me/work".into()));
+        assert_eq!(resolve(Some("work"), false), Some("/etc/gg/work".into()));
+        assert_eq!(
+            resolve(Some("~other"), false),
+            Some("/etc/gg/~other".into())
+        );
     }
 }

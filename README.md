@@ -94,8 +94,13 @@ cargo install gitlab-groups   # installs the `gg` binary
 
 The workspace config is `gg.toml` (or `.gg.toml` if you prefer it hidden), at the root of the folder tree. `gg` searches for it upward from the current directory, then falls back to `~/.config/gg/config.toml`. Use `--config <path>` to point to another file.
 
+The folder holding the config is the workspace root. The root group gets its own folder in it: with `group = "groupA/groupB"`, project `groupA/groupB/backend/api` lives in `groupB/backend/api`. Set `root` to use another folder (required in the global config).
+
 ```toml
 # gg.toml
+# workspace root, defaults to this file's folder ("~" is expanded)
+# root = "~/work/groupB"
+
 [gitlab]
 # gitlab instance
 host = "https://gitlab.example.com"

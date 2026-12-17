@@ -11,7 +11,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] Config loading (`gg.toml` / `.gg.toml`, searched upward from cwd, then `~/.config/gg/config.toml`)
 - [x] GitLab auth: `GITLAB_TOKEN` env → system keyring (`gg auth login|logout|status`)
 - [x] GitLab API client (`reqwest` + `serde`, async with `tokio`), paginated group/subgroup/project listing
-- [ ] Local repo discovery: walk folder tree, map to gitlab projects
+- [x] Local repo discovery: walk folder tree, map to gitlab projects (minimal `gg status` listing)
 - [ ] Error handling (`anyhow` / `thiserror`), logging (`tracing`)
 
 ## 1. Checkout & pull (MVP)

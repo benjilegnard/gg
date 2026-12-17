@@ -40,13 +40,16 @@ pub struct Project {
 }
 
 impl Project {
-    /// Path of the project relative to the `root` group full path, e.g.
-    /// `backend/api-gateway` for root `groupA/groupB`. `None` if the project is
-    /// not inside `root`.
-    pub fn relative_path(&self, root: &str) -> Option<&str> {
+    /// Path of the project in the workspace: from the root group folder
+    /// (included), e.g. `groupB/backend/api` for root group `groupA/groupB`.
+    /// `None` if the project is not inside `root_group`.
+    pub fn workspace_path(&self, root_group: &str) -> Option<&str> {
+        let root_group = root_group.trim_matches('/');
         self.path_with_namespace
-            .strip_prefix(root.trim_matches('/'))?
-            .strip_prefix('/')
+            .strip_prefix(root_group)?
+            .strip_prefix('/')?;
+        let parent_len = root_group.rfind('/').map_or(0, |i| i + 1);
+        Some(&self.path_with_namespace[parent_len..])
     }
 }
 
@@ -88,11 +91,22 @@ mod tests {
     }
 
     #[test]
-    fn relative_path() {
+    fn workspace_path() {
         let p = project("groupA/groupB/backend/api");
-        assert_eq!(p.relative_path("groupA/groupB"), Some("backend/api"));
-        assert_eq!(p.relative_path("/groupA/groupB/"), Some("backend/api"));
-        assert_eq!(p.relative_path("groupA/group"), None);
-        assert_eq!(p.relative_path("other"), None);
+        assert_eq!(
+            p.workspace_path("groupA/groupB"),
+            Some("groupB/backend/api")
+        );
+        assert_eq!(
+            p.workspace_path("/groupA/groupB/"),
+            Some("groupB/backend/api")
+        );
+        assert_eq!(
+            p.workspace_path("groupA"),
+            Some("groupA/groupB/backend/api")
+        );
+        assert_eq!(p.workspace_path("groupA/group"), None);
+        assert_eq!(p.workspace_path("groupA/groupB/backend/api"), None);
+        assert_eq!(p.workspace_path("other"), None);
     }
 }

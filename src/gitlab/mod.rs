@@ -189,9 +189,9 @@ mod tests {
         let relative: Vec<_> = tree
             .projects
             .iter()
-            .filter_map(|p| p.relative_path(&tree.root.full_path))
+            .filter_map(|p| p.workspace_path(&tree.root.full_path))
             .collect();
-        assert_eq!(relative, ["backend/api", "backend/core/lib"]);
+        assert_eq!(relative, ["b/backend/api", "b/backend/core/lib"]);
     }
 
     #[tokio::test]

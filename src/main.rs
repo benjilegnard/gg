@@ -1,10 +1,13 @@
 mod auth;
 mod cli;
 mod config;
-// Listing endpoints are used by `gg checkout` (next roadmap items).
+// Some endpoints and fields are used by later roadmap items (checkout, sync).
 #[allow(dead_code, unused_imports)]
 mod gitlab;
 mod tui;
+// Entry paths / projects and subgroups are used by `gg checkout` and the TUI tree.
+#[allow(dead_code)]
+mod workspace;
 
 use std::{
     error::Error,
@@ -16,6 +19,7 @@ use clap::Parser;
 
 use cli::{AuthCommand, Cli, Command};
 use config::LoadedConfig;
+use workspace::EntryState;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,6 +45,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let loaded = config::load(cli.global.config.as_deref())?;
     match command {
         Command::Auth { action } => auth_command(&action, &loaded).await,
+        Command::Status => status_command(&loaded).await,
         command => {
             let gitlab = &loaded.config.gitlab;
             eprintln!(
@@ -53,6 +58,50 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// Minimal status: GitLab projects mapped to local repositories.
+/// Git state columns come with milestone 2.
+async fn status_command(loaded: &LoadedConfig) -> Result<ExitCode, Box<dyn Error>> {
+    let gitlab_config = &loaded.config.gitlab;
+    let root = loaded.workspace_root()?;
+    let token = auth::resolve(&gitlab_config.host)?;
+    let client = gitlab::Client::new(&gitlab_config.host, token)?;
+    let ws = workspace::Workspace::load(
+        &client,
+        &gitlab_config.group,
+        root,
+        gitlab::ProjectListOptions::default(),
+    )
+    .await?;
+
+    let (mut cloned, mut not_cloned, mut local_only) = (0, 0, 0);
+    for entry in &ws.entries {
+        let (symbol, note) = match entry.state {
+            EntryState::Cloned(_) => {
+                cloned += 1;
+                ("●", "")
+            }
+            EntryState::NotCloned(_) => {
+                not_cloned += 1;
+                ("○", "  (not cloned)")
+            }
+            EntryState::LocalOnly => {
+                local_only += 1;
+                ("?", "  (not on GitLab)")
+            }
+        };
+        println!("{symbol} {}{note}", entry.relative_path);
+    }
+    for (path, err) in &ws.skipped {
+        eprintln!("warning: skipped {}: {err}", path.display());
+    }
+    println!(
+        "\n{} › {}: {cloned} cloned, {not_cloned} not cloned, {local_only} not on GitLab",
+        root.join(workspace::group_folder(&ws.group.full_path)).display(),
+        ws.group.full_path,
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn auth_command(
