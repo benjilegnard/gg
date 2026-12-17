@@ -136,7 +136,8 @@ pub struct Entry {
 #[derive(Debug, Clone)]
 pub enum EntryState {
     /// GitLab project with a local repository.
-    Cloned(Box<Project>),
+    // The project is read by `gg pull` / `gg status` git columns (next items).
+    Cloned(#[allow(dead_code)] Box<Project>),
     /// GitLab project without a local repository.
     NotCloned(Box<Project>),
     /// Local repository matching no listed GitLab project (deleted, moved,
@@ -145,6 +146,7 @@ pub enum EntryState {
 }
 
 impl Entry {
+    #[allow(dead_code)] // Used by `gg pull` (next items).
     pub fn project(&self) -> Option<&Project> {
         match &self.state {
             EntryState::Cloned(project) | EntryState::NotCloned(project) => Some(project),
@@ -260,6 +262,7 @@ pub struct Workspace {
     /// The root group.
     pub group: Group,
     /// All descendant groups, including those without projects.
+    #[allow(dead_code)] // Used by the TUI groups tree (milestone 4).
     pub subgroups: Vec<Group>,
     /// Sorted by relative path.
     pub entries: Vec<Entry>,

@@ -65,6 +65,23 @@ pub struct Config {
     pub gitlab: GitlabConfig,
     #[serde(default)]
     pub cache: CacheConfig,
+    #[serde(default)]
+    pub clone: CloneConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CloneConfig {
+    /// URL used to clone projects.
+    #[serde(default)]
+    pub protocol: CloneProtocol,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloneProtocol {
+    #[default]
+    Ssh,
+    Https,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -288,6 +305,18 @@ mod tests {
             Duration::from_secs(1800)
         );
         let content = format!("{VALID}\n[cache]\nmax_age = \"soon\"\n");
+        assert!(matches!(parse(&content), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn clone_protocol() {
+        assert_eq!(parse(VALID).unwrap().clone.protocol, CloneProtocol::Ssh);
+        let content = format!("{VALID}\n[clone]\nprotocol = \"https\"\n");
+        assert_eq!(
+            parse(&content).unwrap().clone.protocol,
+            CloneProtocol::Https
+        );
+        let content = format!("{VALID}\n[clone]\nprotocol = \"ftp\"\n");
         assert!(matches!(parse(&content), Err(ConfigError::Parse { .. })));
     }
 
