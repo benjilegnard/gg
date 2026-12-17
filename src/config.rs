@@ -17,6 +17,8 @@ use std::{
 
 use serde::Deserialize;
 
+use crate::git;
+
 /// Workspace config file names, by priority (when both exist in the same folder).
 pub const WORKSPACE_FILE_NAMES: [&str; 2] = ["gg.toml", ".gg.toml"];
 
@@ -112,6 +114,12 @@ pub struct CloneConfig {
     /// URL used to clone projects.
     #[serde(default)]
     pub protocol: CloneProtocol,
+    /// Shallow clone depth, `0` for full history.
+    #[serde(default)]
+    pub depth: u32,
+    /// Partial clone filter (e.g. `"blob:none"`), see `git clone --filter`.
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -209,6 +217,10 @@ impl Config {
         }
         if gitlab.group.split('/').any(str::is_empty) {
             return Err(invalid("gitlab.group must not contain empty segments"));
+        }
+        if let Some(filter) = &self.clone.filter {
+            git::validate_filter(filter)
+                .map_err(|message| invalid(&format!("clone.filter: {message}")))?;
         }
         if self.run.jobs == 0 {
             return Err(invalid("run.jobs must be at least 1"));
@@ -372,6 +384,22 @@ mod tests {
         assert_eq!(run.timeout(), None);
         let content = format!("{VALID}\n[run]\njobs = 0\n");
         assert!(matches!(parse(&content), Err(ConfigError::Invalid { .. })));
+    }
+
+    #[test]
+    fn clone_depth_and_filter() {
+        let clone = parse(VALID).unwrap().clone;
+        assert_eq!((clone.depth, clone.filter), (0, None));
+        let content = format!("{VALID}\n[clone]\ndepth = 1\nfilter = \"blob:none\"\n");
+        let clone = parse(&content).unwrap().clone;
+        assert_eq!(
+            (clone.depth, clone.filter.as_deref()),
+            (1, Some("blob:none"))
+        );
+        let content = format!("{VALID}\n[clone]\nfilter = \"blobs:none\"\n");
+        let err = parse(&content).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
+        assert!(err.to_string().contains("clone.filter"), "{err}");
     }
 
     #[test]

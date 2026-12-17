@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    config::{CloneProtocol, LoadedConfig},
+    config::{CloneConfig, CloneProtocol, LoadedConfig},
     engine::{self, Finished, Progress, Report},
     git,
     gitlab::Project,
@@ -36,11 +36,36 @@ pub struct RepoResult {
     pub outcome: Outcome,
 }
 
-pub async fn run(loaded: &LoadedConfig, args: super::RunArgs) -> anyhow::Result<ExitCode> {
+/// `gg checkout` flags overriding `[clone]`.
+#[derive(Debug, Clone, Default)]
+pub struct CheckoutArgs {
+    pub depth: Option<u32>,
+    pub filter: Option<String>,
+    pub no_filter: bool,
+}
+
+/// Clone options: flags first, then `[clone]` config. Depth 0 is a full clone.
+pub fn clone_options(config: &CloneConfig, args: &CheckoutArgs) -> git::CloneOptions {
+    git::CloneOptions {
+        depth: Some(args.depth.unwrap_or(config.depth)).filter(|&d| d > 0),
+        filter: if args.no_filter {
+            None
+        } else {
+            args.filter.clone().or_else(|| config.filter.clone())
+        },
+    }
+}
+
+pub async fn run(
+    loaded: &LoadedConfig,
+    args: super::RunArgs,
+    checkout: CheckoutArgs,
+) -> anyhow::Result<ExitCode> {
     git::version().await?;
     let ws = super::open_workspace(loaded, args.refresh).await?;
     let options = args.engine_options(loaded);
-    tracing::debug!(?options, "checkout");
+    let clone_options = clone_options(&loaded.config.clone, &checkout);
+    tracing::debug!(?options, ?clone_options, "checkout");
 
     let already = ws
         .entries
@@ -48,9 +73,18 @@ pub async fn run(loaded: &LoadedConfig, args: super::RunArgs) -> anyhow::Result<
         .filter(|e| matches!(e.state, EntryState::Cloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
+    if let Some(description) = clone_options.describe()
+        && ws
+            .entries
+            .iter()
+            .any(|e| matches!(e.state, EntryState::NotCloned(_)))
+    {
+        println!("Cloning with {description}");
+    }
     let report = clone_missing(
         &ws.entries,
         loaded.config.clone.protocol,
+        &clone_options,
         options,
         |progress, result| {
             let line = match &result.outcome {
@@ -100,6 +134,7 @@ struct Job {
 pub async fn clone_missing(
     entries: &[Entry],
     protocol: CloneProtocol,
+    clone_options: &git::CloneOptions,
     options: engine::Options,
     mut on_result: impl FnMut(Progress, &RepoResult),
 ) -> Report<RepoResult> {
@@ -120,7 +155,8 @@ pub async fn clone_missing(
         options,
         |job| {
             let (dest, url) = (job.dest.clone(), job.url.clone());
-            async move { clone_one(&dest, &url).await }
+            let clone_options = clone_options.clone();
+            async move { clone_one(&dest, &url, &clone_options).await }
         },
         |outcome| matches!(outcome, Outcome::Failed(_)),
         |progress, job, finished| on_result(progress, &repo_result(job, finished)),
@@ -149,7 +185,7 @@ fn clone_url(project: &Project, protocol: CloneProtocol) -> &str {
     }
 }
 
-async fn clone_one(dest: &Path, url: &str) -> Outcome {
+async fn clone_one(dest: &Path, url: &str, options: &git::CloneOptions) -> Outcome {
     let replace_empty_dir = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() => match is_empty_dir(dest) {
             Ok(true) => true,
@@ -177,7 +213,7 @@ async fn clone_one(dest: &Path, url: &str) -> Outcome {
     // a leftover is hidden from discovery and removed by the next attempt).
     let mut guard = RemoveOnDrop(Some(tmp.clone()));
 
-    if let Err(err) = git::clone(url, &tmp).await {
+    if let Err(err) = git::clone(url, &tmp, options).await {
         return Outcome::Failed(err.to_string());
     }
     if replace_empty_dir && let Err(err) = fs::remove_dir(dest) {
@@ -280,9 +316,15 @@ mod tests {
         ];
 
         let mut progress = Vec::new();
-        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |p, _| {
-            progress.push((p.done, p.total));
-        })
+        let results = clone_missing(
+            &entries,
+            CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
+            PARALLEL,
+            |p, _| {
+                progress.push((p.done, p.total));
+            },
+        )
         .await
         .results;
 
@@ -303,6 +345,37 @@ mod tests {
         assert!(!ws.join("g/deep/nested/.a.gg-clone").exists());
     }
 
+    #[test]
+    fn clone_options_flags_override_config() {
+        let config = CloneConfig {
+            depth: 1,
+            filter: Some("blob:none".into()),
+            ..CloneConfig::default()
+        };
+        let from_config = clone_options(&config, &CheckoutArgs::default());
+        assert_eq!(from_config.depth, Some(1));
+        assert_eq!(from_config.filter.as_deref(), Some("blob:none"));
+
+        let args = CheckoutArgs {
+            depth: Some(0),
+            filter: Some("tree:0".into()),
+            no_filter: false,
+        };
+        let overridden = clone_options(&config, &args);
+        assert_eq!(overridden.depth, None, "--depth 0 means full history");
+        assert_eq!(overridden.filter.as_deref(), Some("tree:0"));
+
+        let args = CheckoutArgs {
+            no_filter: true,
+            ..CheckoutArgs::default()
+        };
+        assert_eq!(clone_options(&config, &args).filter, None);
+        assert_eq!(
+            clone_options(&CloneConfig::default(), &CheckoutArgs::default()),
+            git::CloneOptions::default()
+        );
+    }
+
     #[tokio::test]
     async fn fail_fast_stops_after_first_failure() {
         let tmp = TempDir::new().unwrap();
@@ -319,7 +392,14 @@ mod tests {
             timeout: None,
             fail_fast: true,
         };
-        let report = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {}).await;
+        let report = clone_missing(
+            &entries,
+            CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
+            options,
+            |_, _| {},
+        )
+        .await;
         assert_eq!(report.stopped, Some(engine::Stop::FailFast));
         assert_eq!(report.not_run, 2);
         assert_eq!(report.results.len(), 1);
@@ -335,9 +415,15 @@ mod tests {
         fs::create_dir_all(leftover.join(".git")).unwrap();
 
         let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {})
-            .await
-            .results;
+        let results = clone_missing(
+            &entries,
+            CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
+            PARALLEL,
+            |_, _| {},
+        )
+        .await
+        .results;
         assert_eq!(results[0].outcome, Outcome::Cloned);
         assert!(ws.join("g/a/README").is_file());
         assert!(!leftover.exists());
@@ -354,9 +440,15 @@ mod tests {
             fail_fast: false,
         };
         let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {})
-            .await
-            .results;
+        let results = clone_missing(
+            &entries,
+            CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
+            options,
+            |_, _| {},
+        )
+        .await
+        .results;
         assert_eq!(
             results[0].outcome,
             Outcome::Failed("timed out after 1ms".into())
@@ -373,6 +465,7 @@ mod tests {
         let results = clone_missing(
             &[not_cloned(tmp.path(), "p", "unused")],
             CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
             PARALLEL,
             |_, _| {},
         )
@@ -395,9 +488,13 @@ mod tests {
             path: PathBuf::from("/nowhere/g/a"),
             state: EntryState::Cloned(Box::new(project("u", "u"))),
         }];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {
-            panic!("no callback expected")
-        })
+        let results = clone_missing(
+            &entries,
+            CloneProtocol::Ssh,
+            &git::CloneOptions::default(),
+            PARALLEL,
+            |_, _| panic!("no callback expected"),
+        )
         .await
         .results;
         assert!(results.is_empty());

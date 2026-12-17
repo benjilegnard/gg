@@ -105,7 +105,22 @@ pub enum Command {
     /// Launch the TUI (default)
     Ui,
     /// Initial recursive clone of the root group
-    Checkout,
+    Checkout {
+        /// Shallow clones: only the last N commits of the default branch (0: full history)
+        #[arg(long, value_name = "N")]
+        depth: Option<u32>,
+        /// Partial clones, e.g. blob:none (file contents downloaded on demand)
+        #[arg(
+            long = "clone-filter",
+            value_name = "SPEC",
+            value_parser = parse_filter,
+            conflicts_with = "no_filter"
+        )]
+        filter: Option<String>,
+        /// Full clones even if `[clone] filter` is set
+        #[arg(long = "no-clone-filter")]
+        no_filter: bool,
+    },
     /// Synchronize the folder hierarchy with GitLab groups
     Sync,
     /// Fetch and fast-forward the main branch (skips dirty / diverged repos)
@@ -160,11 +175,15 @@ pub enum AuthCommand {
     Status,
 }
 
+fn parse_filter(spec: &str) -> Result<String, String> {
+    crate::git::validate_filter(spec).map(|()| spec.to_string())
+}
+
 impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Command::Ui => "ui",
-            Command::Checkout => "checkout",
+            Command::Checkout { .. } => "checkout",
             Command::Sync => "sync",
             Command::Pull => "pull",
             Command::Status => "status",
@@ -252,6 +271,26 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["gg", "auth"]).is_err());
+    }
+
+    #[test]
+    fn checkout_clone_options() {
+        let cli = parse(&["checkout", "--depth", "1", "--clone-filter", "blob:none"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Checkout { depth: Some(1), filter: Some(ref f), no_filter: false }) if f == "blob:none"
+        ));
+        assert!(Cli::try_parse_from(["gg", "checkout", "--clone-filter", "nope"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "gg",
+                "checkout",
+                "--clone-filter",
+                "blob:none",
+                "--no-clone-filter"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

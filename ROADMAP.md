@@ -21,7 +21,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] Shell out to `git` for network ops (keeps users' SSH / credential setup working): `clone`, `fetch`, non-interactive SSH (`BatchMode`, user SSH command kept), failure hints
 - [x] `gg pull`: fetch + fast-forward only, skip dirty / diverged repos with a reason (checked out branch; detached / no upstream / gone upstream skipped too)
 - [x] End-of-run summary (`ok / failed / skipped`), never abort on single failure, `--fail-fast` (failures repeated at the end, run time, Ctrl-C: finish running tasks then summary, exit 130)
-- [ ] Shallow / partial clone options (`--depth`, `--filter=blob:none`)
+- [x] Shallow / partial clone options (`--depth`, `--filter=blob:none`) (`[clone] depth` / `filter`, `gg checkout --depth N --clone-filter SPEC --no-clone-filter`)
 - [x] Skip archived projects by default (listing uses `archived=false`; no `--include-archived` flag yet)
 
 ## 2. Status & filtering

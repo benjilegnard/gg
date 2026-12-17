@@ -12,7 +12,7 @@ See [ROADMAP.md](ROADMAP.md) for implementation status.
 
 ```bash
 gg                    # (or gg ui) launch tui by default
-gg checkout           # initial recursive clone of the root group
+gg checkout           # initial recursive clone of the root group (--depth N, --clone-filter SPEC)
 gg sync               # synchronize gitlab groups with folder hierarchy (new / moved / renamed / deleted repos)
 gg pull               # fetch and fast-forward the checked out branch (skips dirty / diverged repos)
 gg status             # compact table: branch, ahead/behind, dirty, last commit, pipeline
@@ -78,7 +78,7 @@ gg change --branch chore/bump-node-22 \
 
 ### Other
 
-- Shallow / partial clones (`--depth`, `--filter=blob:none`) for fast initial checkout
+- Shallow / partial clones (`gg checkout --depth 1`, `--clone-filter blob:none`) for fast initial checkout
 - Hooks: post-clone / post-pull commands (e.g. `npm ci`)
 - Recipes: named reusable changes
 - Multiple root groups / instances (workspaces)
@@ -131,7 +131,11 @@ main_branch = "develop"
 
 [clone]
 protocol = "ssh" # or "https"
-depth = 0 # 0 = full clone
+# shallow clones: only the last N commits of the default branch, 0 = full history
+depth = 0
+# partial clones (git --filter): "blob:none" downloads file contents on demand
+# (needs a network connection later, e.g. for git log -p / checkout of other commits)
+# filter = "blob:none"
 include_archived = false
 
 [cache]

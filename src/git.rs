@@ -92,13 +92,85 @@ pub async fn version() -> Result<String, GitError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Shallow / partial clone settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloneOptions {
+    /// `--depth`: only the last N commits (and only the default branch, as
+    /// git does for shallow clones). `None` for full history.
+    pub depth: Option<u32>,
+    /// `--filter=<spec>` (partial clone), e.g. `blob:none`: missing objects are
+    /// downloaded on demand. Validate with [`validate_filter`].
+    pub filter: Option<String>,
+}
+
+impl CloneOptions {
+    /// Short description for output, e.g. `depth 1, filter blob:none`.
+    pub fn describe(&self) -> Option<String> {
+        let parts: Vec<String> = self
+            .depth
+            .map(|d| format!("depth {d}"))
+            .into_iter()
+            .chain(self.filter.as_ref().map(|f| format!("filter {f}")))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+/// Check a `--filter` spec, using the forms git accepts: `blob:none`,
+/// `blob:limit=<n>[kmg]`, `tree:<depth>`, `object:type=<type>`,
+/// `sparse:oid=<oid>`, `combine:<filter>+<filter>...`.
+pub fn validate_filter(spec: &str) -> Result<(), String> {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn single(spec: &str) -> bool {
+        if spec == "blob:none" {
+            return true;
+        }
+        if let Some(limit) = spec.strip_prefix("blob:limit=") {
+            let number = limit.strip_suffix(['k', 'm', 'g']).unwrap_or(limit);
+            return digits(number);
+        }
+        if let Some(depth) = spec.strip_prefix("tree:") {
+            return digits(depth);
+        }
+        if let Some(kind) = spec.strip_prefix("object:type=") {
+            return matches!(kind, "blob" | "tree" | "commit" | "tag");
+        }
+        if let Some(oid) = spec.strip_prefix("sparse:oid=") {
+            return !oid.is_empty() && !oid.contains(char::is_whitespace);
+        }
+        false
+    }
+    let valid = match spec.strip_prefix("combine:") {
+        Some(parts) => !parts.is_empty() && parts.split('+').all(single),
+        None => single(spec),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid clone filter {spec:?}: expected blob:none, blob:limit=<size>, \
+             tree:<depth>, object:type=<type>, sparse:oid=<oid> or combine:<filter>+<filter>"
+        ))
+    }
+}
+
 /// `git clone <url> <dest>`. Git removes `dest` again if it created it and the
 /// clone fails.
-pub async fn clone(url: &str, dest: &Path) -> Result<(), GitError> {
-    tracing::debug!(url, dest = %dest.display(), "git clone");
-    let output = network_git(None)
-        .await
-        .args(["clone", "--quiet", "--", url])
+pub async fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(), GitError> {
+    tracing::debug!(url, dest = %dest.display(), ?options, "git clone");
+    let mut command = network_git(None).await;
+    command.args(["clone", "--quiet"]);
+    if let Some(depth) = options.depth {
+        command.arg(format!("--depth={depth}"));
+    }
+    if let Some(filter) = &options.filter {
+        command.arg(format!("--filter={filter}"));
+    }
+    let output = command
+        .arg("--")
+        .arg(url)
         .arg(dest)
         .stdout(Stdio::null())
         .output()
@@ -358,6 +430,100 @@ pub mod tests {
     }
 
     #[test]
+    fn validates_filters() {
+        for ok in [
+            "blob:none",
+            "blob:limit=1m",
+            "blob:limit=500",
+            "tree:0",
+            "object:type=commit",
+            "sparse:oid=main:.sparse",
+            "combine:blob:none+tree:3",
+        ] {
+            assert_eq!(validate_filter(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "blobs:none",
+            "blob:limit=",
+            "blob:limit=1x",
+            "tree:",
+            "object:type=file",
+            "combine:",
+            "combine:blob:none+nope",
+        ] {
+            assert!(validate_filter(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn describes_clone_options() {
+        assert_eq!(CloneOptions::default().describe(), None);
+        let options = CloneOptions {
+            depth: Some(1),
+            filter: Some("blob:none".into()),
+        };
+        assert_eq!(
+            options.describe().as_deref(),
+            Some("depth 1, filter blob:none")
+        );
+    }
+
+    /// `file://` so that git uses the real transport (depth and filter are
+    /// ignored for plain local paths).
+    fn file_url(path: &Path) -> String {
+        format!("file://{}", path.display())
+    }
+
+    fn commit_count(repo: &Path) -> String {
+        run_git(repo, &["rev-list", "--count", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn shallow_and_partial_clones() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bare = bare_repo(tmp.path(), "remote");
+        push_commit(&bare, tmp.path(), "second");
+        push_commit(&bare, tmp.path(), "third");
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+        let url = file_url(&bare);
+
+        let full = tmp.path().join("full");
+        clone(&url, &full, &CloneOptions::default()).await.unwrap();
+        assert_eq!(commit_count(&full), "3");
+        assert_eq!(
+            run_git(&full, &["rev-parse", "--is-shallow-repository"]),
+            "false"
+        );
+
+        let shallow = tmp.path().join("shallow");
+        let options = CloneOptions {
+            depth: Some(1),
+            filter: None,
+        };
+        clone(&url, &shallow, &options).await.unwrap();
+        assert_eq!(commit_count(&shallow), "1");
+        assert_eq!(
+            run_git(&shallow, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+
+        let partial = tmp.path().join("partial");
+        let options = CloneOptions {
+            depth: None,
+            filter: Some("blob:none".into()),
+        };
+        clone(&url, &partial, &options).await.unwrap();
+        assert_eq!(commit_count(&partial), "3");
+        assert_eq!(
+            run_git(&partial, &["config", "remote.origin.partialclonefilter"]),
+            "blob:none"
+        );
+        // Checked out files are there (blobs fetched on demand).
+        assert!(partial.join("third").exists());
+    }
+
+    #[test]
     fn parses_status() {
         let clean = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +1 -2\n";
         assert_eq!(
@@ -389,7 +555,9 @@ pub mod tests {
         let bare = bare_repo(tmp.path(), "repo");
         let dest = tmp.path().join("out/repo");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        clone(bare.to_str().unwrap(), &dest).await.unwrap();
+        clone(bare.to_str().unwrap(), &dest, &CloneOptions::default())
+            .await
+            .unwrap();
         assert!(dest.join(".git").is_dir());
         assert!(dest.join("README").is_file());
     }
@@ -398,9 +566,13 @@ pub mod tests {
     async fn clone_failure_has_a_short_message() {
         let tmp = TempDir::new().unwrap();
         let dest = tmp.path().join("repo");
-        let err = clone(tmp.path().join("missing.git").to_str().unwrap(), &dest)
-            .await
-            .unwrap_err();
+        let err = clone(
+            tmp.path().join("missing.git").to_str().unwrap(),
+            &dest,
+            &CloneOptions::default(),
+        )
+        .await
+        .unwrap_err();
         let GitError::Failed { message, .. } = err else {
             panic!("unexpected error: {err:?}");
         };
@@ -484,11 +656,15 @@ pub mod tests {
         let tmp = TempDir::new().unwrap();
         let bare = bare_repo(tmp.path(), "r");
         let clone_dir = tmp.path().join("clone");
-        clone(bare.to_str().unwrap(), &clone_dir).await.unwrap();
+        clone(bare.to_str().unwrap(), &clone_dir, &CloneOptions::default())
+            .await
+            .unwrap();
 
         // Push a new commit to the bare repo from another clone.
         let other = tmp.path().join("other");
-        clone(bare.to_str().unwrap(), &other).await.unwrap();
+        clone(bare.to_str().unwrap(), &other, &CloneOptions::default())
+            .await
+            .unwrap();
         let git_in = |dir: &Path, args: &[&str]| {
             let out = StdCommand::new("git")
                 .args(args)

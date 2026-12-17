@@ -222,11 +222,18 @@ mod tests {
 
     impl Fixture {
         async fn new(name: &str) -> Self {
+            Self::with_options(name, &git::CloneOptions::default()).await
+        }
+
+        async fn with_options(name: &str, options: &git::CloneOptions) -> Self {
             let tmp = TempDir::new().unwrap();
             let bare = bare_repo(&tmp.path().join("remote"), name);
+            run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
             let repo = tmp.path().join("ws/g").join(name);
             fs::create_dir_all(repo.parent().unwrap()).unwrap();
-            git::clone(bare.to_str().unwrap(), &repo).await.unwrap();
+            // file:// so that depth and filter apply.
+            let url = format!("file://{}", bare.display());
+            git::clone(&url, &repo, options).await.unwrap();
             Fixture { tmp, bare, repo }
         }
 
@@ -255,6 +262,29 @@ mod tests {
             Outcome::Updated { commits: 2, .. }
         ));
         assert_eq!(f.head(), pushed);
+    }
+
+    #[tokio::test]
+    async fn pulls_shallow_and_partial_clones() {
+        for options in [
+            git::CloneOptions {
+                depth: Some(1),
+                filter: None,
+            },
+            git::CloneOptions {
+                depth: None,
+                filter: Some("blob:none".into()),
+            },
+        ] {
+            let f = Fixture::with_options("r", &options).await;
+            let pushed = f.push("a");
+            assert!(
+                matches!(f.pull().await, Outcome::Updated { commits: 1, .. }),
+                "{options:?}"
+            );
+            assert_eq!(f.head(), pushed);
+            assert!(f.repo.join("a").exists());
+        }
     }
 
     #[tokio::test]
