@@ -33,12 +33,12 @@ pub enum ConfigError {
         start: PathBuf,
         global: Option<PathBuf>,
     },
-    #[error("cannot read {}: {source}", path.display())]
+    #[error("cannot read {}", path.display())]
     Read {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("invalid config {}: {source}", path.display())]
+    #[error("invalid config {}", path.display())]
     Parse {
         path: PathBuf,
         source: Box<toml::de::Error>,
@@ -168,6 +168,7 @@ pub fn load_file(path: &Path, is_global: bool) -> Result<LoadedConfig, ConfigErr
         is_global,
         home_dir().as_deref(),
     );
+    tracing::debug!(path = %path.display(), is_global, root = ?root, "config loaded");
     Ok(LoadedConfig { path, config, root })
 }
 
@@ -261,7 +262,8 @@ mod tests {
     fn missing_field_is_a_parse_error() {
         let err = parse("[gitlab]\nhost = \"https://gitlab.com\"\n").unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
-        assert!(err.to_string().contains("group"), "{err}");
+        let cause = std::error::Error::source(&err).unwrap().to_string();
+        assert!(cause.contains("group"), "{cause}");
     }
 
     #[test]

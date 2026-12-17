@@ -33,6 +33,7 @@ gg auth login         # store the gitlab token in the system keyring (also: logo
 - Per-repo timeouts, retries on network errors
 - Last run results are persisted: `gg run --only-failed` to retry
 - Per-repo logs, `--output json` for scripting
+- `-v` / `-vv` / `-vvv` for more details on stderr, or `GG_LOG=<filter>` (e.g. `GG_LOG=gg::gitlab=debug`)
 
 ### Filtering & targeting
 

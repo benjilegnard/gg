@@ -30,6 +30,10 @@ pub struct GlobalArgs {
     #[arg(short, long, global = true, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
     pub jobs: Option<u16>,
 
+    /// More logs on stderr (-v info, -vv debug, -vvv trace). GG_LOG overrides it.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
     /// Output format
     #[arg(short, long, global = true, value_enum, default_value_t = OutputFormat::Text)]
     pub output: OutputFormat,
@@ -189,6 +193,7 @@ mod tests {
         assert_eq!(cli.global.output, OutputFormat::Text);
         assert_eq!(cli.global.jobs, None);
         assert_eq!(cli.global.config, None);
+        assert_eq!(cli.global.verbose, 0);
     }
 
     #[test]
@@ -206,6 +211,12 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Pull)));
         assert_eq!(cli.global.jobs, Some(4));
         assert_eq!(cli.filters.path_globs, vec!["backend/**"]);
+    }
+
+    #[test]
+    fn verbose_is_counted() {
+        assert_eq!(parse(&["-vv", "status"]).global.verbose, 2);
+        assert_eq!(parse(&["status", "-v", "-v", "-v"]).global.verbose, 3);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Low level GitLab REST v4 client: authentication, errors, pagination.
 
-use std::{error::Error as StdError, time::Duration};
+use std::time::{Duration, Instant};
 
 use reqwest::{Response, StatusCode, Url, header::HeaderMap};
 use serde::de::DeserializeOwned;
@@ -16,8 +16,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum GitlabError {
     #[error("invalid GitLab host {host:?}: {message}")]
     InvalidHost { host: String, message: String },
-    #[error("request to GitLab failed: {}", chain(.0))]
-    Request(reqwest::Error),
+    #[error("request to GitLab failed")]
+    Request(#[from] reqwest::Error),
     #[error("GitLab authentication failed (401) on {url}: check your token")]
     Unauthorized { url: Url },
     #[error("not found on GitLab (404): {url} (check the path and your token permissions)")]
@@ -30,12 +30,6 @@ pub enum GitlabError {
     },
     #[error("GitLab returned an invalid pagination link: {link}")]
     InvalidNextLink { link: String },
-}
-
-impl From<reqwest::Error> for GitlabError {
-    fn from(err: reqwest::Error) -> Self {
-        GitlabError::Request(err)
-    }
 }
 
 pub type Result<T, E = GitlabError> = std::result::Result<T, E>;
@@ -106,10 +100,12 @@ impl Client {
             .append_pair("page", "1");
 
         let mut items = Vec::new();
+        let mut pages = 0;
         loop {
             let response = self.send(url.clone()).await?;
             let next = next_page_url(response.headers(), &url, &self.base)?;
             items.extend(response.json::<Vec<T>>().await?);
+            pages += 1;
             match next {
                 Some(next) if next != url => url = next,
                 Some(next) => {
@@ -117,19 +113,37 @@ impl Client {
                         link: next.to_string(),
                     });
                 }
-                None => return Ok(items),
+                None => {
+                    tracing::debug!(
+                        path = url.path(),
+                        pages,
+                        items = items.len(),
+                        "list fetched"
+                    );
+                    return Ok(items);
+                }
             }
         }
     }
 
     async fn send(&self, url: Url) -> Result<Response> {
-        let response = self
+        let start = Instant::now();
+        // The token is in a header: never log headers.
+        let result = self
             .http
-            .get(url)
+            .get(url.clone())
             .header("PRIVATE-TOKEN", self.token.secret())
             .send()
-            .await?;
-        check_status(response).await
+            .await;
+        let elapsed_ms = start.elapsed().as_millis();
+        match &result {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                tracing::debug!(%url, status, elapsed_ms, "GET");
+            }
+            Err(err) => tracing::debug!(%url, elapsed_ms, error = %err, "GET failed"),
+        }
+        check_status(result?).await
     }
 }
 
@@ -231,18 +245,6 @@ fn next_link(header: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// Display an error with its sources, `a: b: c`.
-fn chain(err: &dyn StdError) -> String {
-    let mut out = err.to_string();
-    let mut source = err.source();
-    while let Some(err) = source {
-        out.push_str(": ");
-        out.push_str(&err.to_string());
-        source = err.source();
-    }
-    out
 }
 
 #[cfg(test)]

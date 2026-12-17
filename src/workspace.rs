@@ -86,6 +86,7 @@ pub fn discover(root: &Path, group_folder: &str) -> io::Result<Discovery> {
             }
             let path = entry.path();
             if fs::symlink_metadata(path.join(".git")).is_ok() {
+                tracing::trace!(path = %path.display(), "repository found");
                 discovery.repos.push(LocalRepo {
                     relative_path: relative_path(root, &path),
                     path,
@@ -99,6 +100,12 @@ pub fn discover(root: &Path, group_folder: &str) -> io::Result<Discovery> {
     discovery
         .repos
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    tracing::debug!(
+        root = %root.display(),
+        repos = discovery.repos.len(),
+        skipped = discovery.skipped.len(),
+        "local discovery done"
+    );
     Ok(discovery)
 }
 
@@ -188,7 +195,7 @@ pub fn map_projects(
 pub enum WorkspaceError {
     #[error(transparent)]
     Gitlab(#[from] gitlab::GitlabError),
-    #[error("cannot read workspace root {}: {source}", path.display())]
+    #[error("cannot read workspace root {}", path.display())]
     Root { path: PathBuf, source: io::Error },
 }
 
@@ -227,6 +234,13 @@ impl Workspace {
         };
         let list = async { Ok(client.group_tree(root_group, options).await?) };
         let (tree, discovery) = tokio::try_join!(list, walk)?;
+        tracing::info!(
+            group = %tree.root.full_path,
+            projects = tree.projects.len(),
+            subgroups = tree.subgroups.len(),
+            local_repos = discovery.repos.len(),
+            "workspace loaded"
+        );
 
         let entries = map_projects(root, &tree.root.full_path, tree.projects, discovery.repos);
         Ok(Workspace {

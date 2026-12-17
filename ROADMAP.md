@@ -12,7 +12,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] GitLab auth: `GITLAB_TOKEN` env → system keyring (`gg auth login|logout|status`)
 - [x] GitLab API client (`reqwest` + `serde`, async with `tokio`), paginated group/subgroup/project listing
 - [x] Local repo discovery: walk folder tree, map to gitlab projects (minimal `gg status` listing)
-- [ ] Error handling (`anyhow` / `thiserror`), logging (`tracing`)
+- [x] Error handling (`anyhow` / `thiserror`), logging (`tracing`, `-v` / `GG_LOG`)
 
 ## 1. Checkout & pull (MVP)
 

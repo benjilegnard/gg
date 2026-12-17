@@ -16,7 +16,7 @@ const KEYRING_SERVICE: &str = "gg";
 pub enum AuthError {
     #[error("no GitLab token for {host}: set {TOKEN_ENV_VAR} or run `gg auth login`")]
     NotFound { host: String },
-    #[error("system keyring error: {0}")]
+    #[error("system keyring error")]
     Keyring(#[from] keyring::Error),
     #[error("token must not be empty")]
     EmptyToken,
@@ -67,11 +67,10 @@ impl fmt::Debug for Token {
 
 /// Find the token for `host`: `GITLAB_TOKEN` first, then the system keyring.
 pub fn resolve(host: &str) -> Result<Token, AuthError> {
-    resolve_with(
-        std::env::var(TOKEN_ENV_VAR).ok(),
-        || keyring_get(host),
-        host,
-    )
+    let env = std::env::var(TOKEN_ENV_VAR).ok();
+    let token = resolve_with(env, || keyring_get(host), host)?;
+    tracing::debug!(host, source = %token.source, "GitLab token found");
+    Ok(token)
 }
 
 fn resolve_with(
