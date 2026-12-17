@@ -150,6 +150,22 @@ has_file = "package.json"
 post_clone = "npm ci"
 ```
 
+## Git and SSH
+
+Clone, fetch and push run the `git` binary, so your usual setup applies: `~/.ssh/config` (`ProxyCommand`, `IdentityFile`...), the SSH agent, credential helpers, `url.<base>.insteadOf`, proxies.
+
+Many repositories are processed in parallel, so git never prompts:
+
+- SSH runs with `BatchMode=yes`: an unknown host key or a key passphrase makes the clone fail with a hint instead of waiting for an answer. If you set your own `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`, it is used as is.
+- HTTPS never asks for a username / password: use a credential helper, or the `ssh` protocol.
+
+Before the first `gg checkout`:
+
+```bash
+ssh -T git@gitlab.example.com   # accept the host key once
+ssh-add                         # load a passphrase-protected key in the agent
+```
+
 ## UI
 
 A lazygit/lazydocker inspired terminal interface to browse and visualize and run commands.
