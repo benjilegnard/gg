@@ -1,26 +1,26 @@
-use ratatui::{
-    DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyCode},
-    widgets::{Block, Paragraph},
-};
+mod cli;
+mod tui;
 
-fn main() -> std::io::Result<()> {
-    ratatui::run(app)
-}
+use std::process::ExitCode;
 
-fn app(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
-    loop {
-        terminal.draw(render)?;
-        if let Event::Key(key) = event::read()?
-            && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-        {
-            return Ok(());
+use clap::Parser;
+
+use cli::{Cli, Command};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        None | Some(Command::Ui) => match tui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("gg: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(command) => {
+            eprintln!("gg: `{}` is not implemented yet", command.name());
+            ExitCode::FAILURE
         }
     }
-}
-
-fn render(frame: &mut Frame) {
-    let block = Block::bordered().title(" gg — gitlab groups ");
-    let text = Paragraph::new("Hello from ratatui! Press 'q' to quit.").block(block);
-    frame.render_widget(text, frame.area());
 }

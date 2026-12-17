@@ -1,0 +1,205 @@
+//! Command line definition.
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Manage a local folder tree of checked-out GitLab groups.
+#[derive(Debug, Parser)]
+#[command(name = "gg", version, about, long_about = None)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    #[command(flatten)]
+    pub filters: Filters,
+
+    /// Subcommand to run. Launches the TUI when omitted.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// Flags shared by every subcommand.
+#[derive(Debug, Args)]
+pub struct GlobalArgs {
+    /// Maximum number of repositories processed in parallel (default: from config)
+    #[arg(short, long, global = true, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    pub jobs: Option<u16>,
+
+    /// Output format
+    #[arg(short, long, global = true, value_enum, default_value_t = OutputFormat::Text)]
+    pub output: OutputFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    /// Human readable output
+    Text,
+    /// Machine readable JSON
+    Json,
+}
+
+/// Repository selection, shared by every subcommand.
+#[derive(Debug, Default, Args)]
+#[command(next_help_heading = "Filters")]
+pub struct Filters {
+    /// Group path glob (e.g. "backend/**")
+    #[arg(long = "filter", global = true, value_name = "GLOB")]
+    pub path_globs: Vec<String>,
+
+    /// Repository name regex (e.g. "^api-")
+    #[arg(long, global = true, value_name = "REGEX")]
+    pub name: Option<String>,
+
+    /// GitLab topic (repeatable)
+    #[arg(long = "topic", global = true, value_name = "TOPIC")]
+    pub topics: Vec<String>,
+
+    /// Only repositories with local changes
+    #[arg(long, global = true)]
+    pub dirty: bool,
+
+    /// Only repositories behind their upstream
+    #[arg(long, global = true)]
+    pub behind: bool,
+
+    /// Only projects not cloned locally
+    #[arg(long, global = true)]
+    pub not_cloned: bool,
+
+    /// Only repositories on the given branch
+    #[arg(long, global = true, value_name = "BRANCH")]
+    pub on_branch: Option<String>,
+
+    /// Only repositories containing this file
+    #[arg(long, global = true, value_name = "PATH")]
+    pub has_file: Option<String>,
+
+    /// Only repositories whose content matches this pattern
+    #[arg(long, global = true, value_name = "PATTERN")]
+    pub contains: Option<String>,
+
+    /// Named filter set from config
+    #[arg(long, global = true, value_name = "NAME")]
+    pub set: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Launch the TUI (default)
+    Ui,
+    /// Initial recursive clone of the root group
+    Checkout,
+    /// Synchronize the folder hierarchy with GitLab groups
+    Sync,
+    /// Fetch and fast-forward the main branch (skips dirty / diverged repos)
+    Pull,
+    /// Compact table: branch, ahead/behind, dirty, last commit
+    Status,
+    /// Run a command in every repository
+    Run {
+        /// Shell command to run
+        #[arg(short, long)]
+        command: String,
+    },
+    /// Branch, change, commit, push and open MRs across many repositories
+    Change,
+    /// Track merge requests of a change campaign
+    Mr,
+    /// Search across all repositories
+    Grep {
+        /// Pattern to search for
+        pattern: String,
+    },
+    /// Collect one value per repository into a table
+    Report {
+        /// Shell command whose output is the value
+        #[arg(short, long)]
+        command: String,
+    },
+    /// Fuzzy-jump to a repository
+    Cd {
+        /// Repository name (fuzzy)
+        name: String,
+    },
+    /// Open a repository in GitLab
+    Open {
+        /// Repository name (fuzzy)
+        name: String,
+    },
+}
+
+impl Command {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Ui => "ui",
+            Command::Checkout => "checkout",
+            Command::Sync => "sync",
+            Command::Pull => "pull",
+            Command::Status => "status",
+            Command::Run { .. } => "run",
+            Command::Change => "change",
+            Command::Mr => "mr",
+            Command::Grep { .. } => "grep",
+            Command::Report { .. } => "report",
+            Command::Cd { .. } => "cd",
+            Command::Open { .. } => "open",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("gg").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn verify_cli() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_subcommand_means_tui() {
+        let cli = parse(&[]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.global.output, OutputFormat::Text);
+        assert_eq!(cli.global.jobs, None);
+    }
+
+    #[test]
+    fn global_flags_after_subcommand() {
+        let cli = parse(&["status", "--jobs", "8", "--output", "json", "--dirty"]);
+        assert!(matches!(cli.command, Some(Command::Status)));
+        assert_eq!(cli.global.jobs, Some(8));
+        assert_eq!(cli.global.output, OutputFormat::Json);
+        assert!(cli.filters.dirty);
+    }
+
+    #[test]
+    fn global_flags_before_subcommand() {
+        let cli = parse(&["-j", "4", "--filter", "backend/**", "pull"]);
+        assert!(matches!(cli.command, Some(Command::Pull)));
+        assert_eq!(cli.global.jobs, Some(4));
+        assert_eq!(cli.filters.path_globs, vec!["backend/**"]);
+    }
+
+    #[test]
+    fn repeatable_filters() {
+        let cli = parse(&["status", "--topic", "deps", "--topic", "node"]);
+        assert_eq!(cli.filters.topics, vec!["deps", "node"]);
+    }
+
+    #[test]
+    fn run_requires_command() {
+        assert!(Cli::try_parse_from(["gg", "run"]).is_err());
+        let cli = parse(&["run", "--command", "ls"]);
+        assert!(matches!(cli.command, Some(Command::Run { command }) if command == "ls"));
+    }
+
+    #[test]
+    fn jobs_must_be_positive() {
+        assert!(Cli::try_parse_from(["gg", "--jobs", "0"]).is_err());
+    }
+}

@@ -7,7 +7,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 ## 0. Foundations
 
 - [x] Rust project, ratatui dependency
-- [ ] CLI skeleton with `clap` (subcommands, global flags: `--jobs`, `--output`, filters)
+- [x] CLI skeleton with `clap` (subcommands, global flags: `--jobs`, `--output`, filters)
 - [ ] Config loading (`.ggconfig.toml`, searched upward from cwd, then `~/.config/gg/`)
 - [ ] GitLab auth: `GITLAB_TOKEN` env → system keyring
 - [ ] GitLab API client (`gitlab` crate or `reqwest` + `serde`), paginated group/subgroup/project listing
