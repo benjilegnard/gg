@@ -131,6 +131,21 @@ pub enum Command {
         /// Repository name (fuzzy)
         name: String,
     },
+    /// Manage the GitLab token stored in the system keyring
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Store a token in the system keyring (prompted, or read from stdin when piped)
+    Login,
+    /// Remove the token from the system keyring
+    Logout,
+    /// Show where the token is read from
+    Status,
 }
 
 impl Command {
@@ -148,6 +163,7 @@ impl Command {
             Command::Report { .. } => "report",
             Command::Cd { .. } => "cd",
             Command::Open { .. } => "open",
+            Command::Auth { .. } => "auth",
         }
     }
 }
@@ -203,6 +219,18 @@ mod tests {
         assert!(Cli::try_parse_from(["gg", "run"]).is_err());
         let cli = parse(&["run", "--command", "ls"]);
         assert!(matches!(cli.command, Some(Command::Run { command }) if command == "ls"));
+    }
+
+    #[test]
+    fn auth_subcommands() {
+        let cli = parse(&["auth", "login"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthCommand::Login
+            })
+        ));
+        assert!(Cli::try_parse_from(["gg", "auth"]).is_err());
     }
 
     #[test]

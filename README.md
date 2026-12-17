@@ -23,6 +23,7 @@ gg grep <pattern>     # search across all repos, grouped by repo
 gg report --command=""# collect one value per repo into a table / csv / json
 gg cd <name>          # fuzzy-jump to a repo (shell function)
 gg open <name>        # open repo in gitlab
+gg auth login         # store the gitlab token in the system keyring (also: logout, status)
 ```
 
 ### Parallel & robust
