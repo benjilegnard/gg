@@ -26,7 +26,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 
 ## 2. Status & filtering
 
-- [ ] Local git state via `gix` / `git2`: branch, ahead/behind, dirty, last commit
+- [x] Local git state via `gix` / `git2`: branch, ahead/behind, dirty, last commit (`gix`, falls back to the `git` binary; used by `gg pull` and `gg status`)
 - [ ] `gg status`: compact table output
 - [ ] Filters: group path glob, name regex, gitlab topics
 - [ ] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch`

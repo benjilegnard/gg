@@ -16,6 +16,7 @@ use crate::{
     config::LoadedConfig,
     engine::{self, Finished, Progress, Report},
     git::{self, RepoStatus},
+    local,
     workspace::{Entry, EntryState},
 };
 
@@ -144,7 +145,7 @@ fn repo_result(job: &Job, finished: &Finished<Outcome>) -> RepoResult {
 }
 
 async fn pull_one(repo: &Path) -> Outcome {
-    let before = match git::status(repo).await {
+    let before = match local::status(repo).await {
         Ok(status) => status,
         Err(err) => return Outcome::Failed(err.to_string()),
     };
@@ -158,7 +159,7 @@ async fn pull_one(repo: &Path) -> Outcome {
     if let Err(err) = git::fetch(repo).await {
         return Outcome::Failed(err.to_string());
     }
-    let after = match git::status(repo).await {
+    let after = match local::status(repo).await {
         Ok(status) => status,
         Err(err) => return Outcome::Failed(err.to_string()),
     };

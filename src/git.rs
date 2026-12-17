@@ -179,6 +179,37 @@ pub async fn clone(url: &str, dest: &Path, options: &CloneOptions) -> Result<(),
     check(&output)
 }
 
+/// Last commit of HEAD: (abbreviated id, unix time, author, summary), `None`
+/// on an unborn branch.
+pub async fn last_commit(repo: &Path) -> Result<Option<(String, i64, String, String)>, GitError> {
+    let head = git()
+        .current_dir(repo)
+        .args(["rev-parse", "--quiet", "--verify", "HEAD"])
+        .output()
+        .await
+        .map_err(spawn_error)?;
+    if !head.status.success() {
+        return Ok(None);
+    }
+    let output = git()
+        .current_dir(repo)
+        .args(["log", "-1", "--abbrev=8", "--format=%h%x00%ct%x00%an%x00%s"])
+        .output()
+        .await
+        .map_err(spawn_error)?;
+    check(&output)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.trim_end_matches('\n').splitn(4, '\0');
+    let mut next = || fields.next().unwrap_or_default().to_string();
+    let (id, time, author, summary) = (next(), next(), next(), next());
+    Ok(Some((
+        id,
+        time.parse().unwrap_or_default(),
+        author,
+        summary,
+    )))
+}
+
 /// `git fetch` of the default remote, in the repository at `repo`.
 pub async fn fetch(repo: &Path) -> Result<(), GitError> {
     tracing::debug!(repo = %repo.display(), "git fetch");

@@ -2,7 +2,7 @@
 name = "gitlab-groups"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 
 description = "CLI/TUI to manage a local checkout of GitLab group trees"
 license = "MIT"
@@ -20,6 +20,7 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
+gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "attributes"] }
 humantime-serde = "1.1.1"
 keyring = "4.2.0"
 ratatui = "0.30.2"

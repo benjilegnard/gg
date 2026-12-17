@@ -86,7 +86,7 @@ gg change --branch chore/bump-node-22 \
 
 ## Installation
 
-Requires Rust 1.89 or later.
+Requires Rust 1.95 or later.
 
 ```bash
 cargo install gitlab-groups   # installs the `gg` binary

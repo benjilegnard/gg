@@ -8,6 +8,7 @@ mod git;
 // Some endpoints and fields are used by later roadmap items (sync, MRs).
 #[allow(dead_code, unused_imports)]
 mod gitlab;
+mod local;
 mod logging;
 mod tui;
 mod workspace;
