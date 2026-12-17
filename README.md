@@ -28,7 +28,7 @@ gg auth login         # store the gitlab token in the system keyring (also: logo
 
 ### Parallel & robust
 
-- Parallel execution with a concurrency limit (`--jobs 16`)
+- Parallel execution with a concurrency limit (`--jobs 8`)
 - Never stops on a single failure: end-of-run summary (`142 ok, 3 failed, 5 skipped`), `--fail-fast` opt-in
 - Per-repo timeouts, retries on network errors
 - Last run results are persisted: `gg run --only-failed` to retry
@@ -138,8 +138,8 @@ include_archived = false
 max_age = "24h"
 
 [run]
-jobs = 16 # parallelism
-timeout = "5m" # per-repo timeout
+jobs = 8 # repos processed at once (--jobs), keep it under sshd MaxStartups (10 by default)
+timeout = "10m" # per-repo timeout, "0s" for none
 
 # named filter sets: gg run --set frontend
 [sets.frontend]

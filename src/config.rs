@@ -67,6 +67,44 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub clone: CloneConfig,
+    #[serde(default)]
+    pub run: RunConfig,
+}
+
+/// Parallel execution settings, shared by commands working on many repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunConfig {
+    /// Repositories processed at once. `--jobs` overrides it. The default stays
+    /// below sshd's default `MaxStartups` (10), which drops extra connections.
+    #[serde(default = "default_jobs")]
+    pub jobs: usize,
+    /// Per-repository time limit (e.g. `"10m"`), `"0s"` for no limit.
+    #[serde(default = "default_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        RunConfig {
+            jobs: default_jobs(),
+            timeout: default_timeout(),
+        }
+    }
+}
+
+impl RunConfig {
+    /// The timeout, `None` when disabled (`0s`).
+    pub fn timeout(&self) -> Option<Duration> {
+        (!self.timeout.is_zero()).then_some(self.timeout)
+    }
+}
+
+fn default_jobs() -> usize {
+    8
+}
+
+fn default_timeout() -> Duration {
+    Duration::from_secs(10 * 60)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -171,6 +209,9 @@ impl Config {
         }
         if gitlab.group.split('/').any(str::is_empty) {
             return Err(invalid("gitlab.group must not contain empty segments"));
+        }
+        if self.run.jobs == 0 {
+            return Err(invalid("run.jobs must be at least 1"));
         }
         Ok(())
     }
@@ -318,6 +359,19 @@ mod tests {
         );
         let content = format!("{VALID}\n[clone]\nprotocol = \"ftp\"\n");
         assert!(matches!(parse(&content), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn run_settings() {
+        let run = parse(VALID).unwrap().run;
+        assert_eq!(run.jobs, 8);
+        assert_eq!(run.timeout(), Some(Duration::from_secs(600)));
+        let content = format!("{VALID}\n[run]\njobs = 4\ntimeout = \"0s\"\n");
+        let run = parse(&content).unwrap().run;
+        assert_eq!(run.jobs, 4);
+        assert_eq!(run.timeout(), None);
+        let content = format!("{VALID}\n[run]\njobs = 0\n");
+        assert!(matches!(parse(&content), Err(ConfigError::Invalid { .. })));
     }
 
     #[test]

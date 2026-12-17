@@ -3,6 +3,7 @@ mod cache;
 mod cli;
 mod commands;
 mod config;
+mod engine;
 mod git;
 // Some endpoints and fields are used by later roadmap items (sync, MRs).
 #[allow(dead_code, unused_imports)]
@@ -47,7 +48,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match command {
         Command::Auth { action } => commands::auth::run(&action, &loaded).await,
         Command::Status => commands::status::run(&loaded, refresh).await,
-        Command::Checkout => commands::checkout::run(&loaded, refresh).await,
+        Command::Checkout => commands::checkout::run(&loaded, refresh, cli.global.jobs).await,
         command => bail!("`{}` is not implemented yet", command.name()),
     }
 }

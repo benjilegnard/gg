@@ -17,7 +17,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 ## 1. Checkout & pull (MVP)
 
 - [x] `gg checkout`: recursive clone of the root group into a matching folder hierarchy (sequential, `[clone] protocol`)
-- [ ] Parallel execution engine with concurrency limit (`--jobs`), per-repo timeout
+- [x] Parallel execution engine with concurrency limit (`--jobs`, `[run] jobs` default 8), per-repo timeout (`[run] timeout` default 10m)
 - [~] Shell out to `git` for network ops (keeps users' SSH / credential setup working): `clone` done in `src/git.rs`
 - [ ] `gg pull`: fetch + fast-forward only, skip dirty / diverged repos with a reason
 - [ ] End-of-run summary (`ok / failed / skipped`), never abort on single failure, `--fail-fast`

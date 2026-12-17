@@ -1,13 +1,23 @@
 //! `gg checkout`: clone every GitLab project of the root group that is not
 //! cloned yet, into `<root>/<group folder>/<project path>`.
 //!
-//! Clones run one after another for now (parallel engine: next roadmap item).
-//! A failed clone does not stop the others.
+//! Clones run in parallel (`--jobs` / `[run] jobs`) with a per-repository
+//! timeout (`[run] timeout`). A failed clone does not stop the others.
+//!
+//! Each clone goes into a hidden temporary folder next to its destination,
+//! then is renamed into place: a killed or timed out clone never leaves a
+//! partial repository that discovery would see as cloned.
 
-use std::{fs, io, path::Path, process::ExitCode};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use crate::{
     config::{CloneProtocol, LoadedConfig},
+    engine::{self, Progress, TaskOutcome},
     git,
     gitlab::Project,
     workspace::{Entry, EntryState},
@@ -27,10 +37,18 @@ pub struct RepoResult {
     pub outcome: Outcome,
 }
 
-pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCode> {
+pub async fn run(
+    loaded: &LoadedConfig,
+    refresh: bool,
+    jobs: Option<u16>,
+) -> anyhow::Result<ExitCode> {
     git::version().await?;
     let ws = super::open_workspace(loaded, refresh).await?;
-    let protocol = loaded.config.clone.protocol;
+    let options = engine::Options {
+        jobs: jobs.map_or(loaded.config.run.jobs, usize::from),
+        timeout: loaded.config.run.timeout(),
+    };
+    tracing::debug!(?options, "checkout");
 
     let already = ws
         .entries
@@ -38,14 +56,19 @@ pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCod
         .filter(|e| matches!(e.state, EntryState::Cloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
-    let results = clone_missing(&ws.entries, protocol, |done, total, result| {
-        let line = match &result.outcome {
-            Outcome::Cloned => format!("✓ {}", result.relative_path),
-            Outcome::Failed(reason) => format!("✗ {}: {reason}", result.relative_path),
-            Outcome::Skipped(reason) => format!("- {}: {reason}", result.relative_path),
-        };
-        println!("[{done:>width$}/{total}] {line}");
-    })
+    let results = clone_missing(
+        &ws.entries,
+        loaded.config.clone.protocol,
+        options,
+        |progress, result| {
+            let line = match &result.outcome {
+                Outcome::Cloned => format!("✓ {}", result.relative_path),
+                Outcome::Failed(reason) => format!("✗ {}: {reason}", result.relative_path),
+                Outcome::Skipped(reason) => format!("- {}: {reason}", result.relative_path),
+            };
+            println!("[{:>width$}/{}] {line}", progress.done, progress.total);
+        },
+    )
     .await;
 
     let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.outcome)).count();
@@ -68,32 +91,74 @@ pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCod
     })
 }
 
-/// Clone every `NotCloned` entry, one after another. `on_result` is called
-/// after each project with (done, total, result).
+/// A clone to do.
+struct Job {
+    relative_path: String,
+    dest: PathBuf,
+    url: String,
+}
+
+/// Clone every `NotCloned` entry with the parallel engine. `on_result` is
+/// called as each clone finishes. Results are in the order of `entries`.
 pub async fn clone_missing(
     entries: &[Entry],
     protocol: CloneProtocol,
-    mut on_result: impl FnMut(usize, usize, &RepoResult),
+    options: engine::Options,
+    mut on_result: impl FnMut(Progress, &RepoResult),
 ) -> Vec<RepoResult> {
-    let todo: Vec<(&Entry, &Project)> = entries
+    let jobs: Vec<Job> = entries
         .iter()
         .filter_map(|entry| match &entry.state {
-            EntryState::NotCloned(project) => Some((entry, project.as_ref())),
+            EntryState::NotCloned(project) => Some(Job {
+                relative_path: entry.relative_path.clone(),
+                dest: entry.path.clone(),
+                url: clone_url(project, protocol).to_string(),
+            }),
             _ => None,
         })
         .collect();
 
-    let mut results = Vec::with_capacity(todo.len());
-    for (index, (entry, project)) in todo.iter().enumerate() {
-        let outcome = clone_one(&entry.path, clone_url(project, protocol)).await;
-        let result = RepoResult {
-            relative_path: entry.relative_path.clone(),
-            outcome,
-        };
-        on_result(index + 1, todo.len(), &result);
-        results.push(result);
+    engine::run(
+        jobs,
+        options,
+        |job| {
+            let (dest, url) = (job.dest.clone(), job.url.clone());
+            async move { clone_one(&dest, &url).await }
+        },
+        |progress, job, outcome| on_result(progress, &repo_result(job, outcome)),
+    )
+    .await
+    .iter()
+    .map(|(job, outcome)| repo_result(job, outcome))
+    .collect()
+}
+
+fn repo_result(job: &Job, outcome: &TaskOutcome<Outcome>) -> RepoResult {
+    RepoResult {
+        relative_path: job.relative_path.clone(),
+        outcome: match outcome {
+            TaskOutcome::Done(outcome) => outcome.clone(),
+            TaskOutcome::TimedOut(limit) => {
+                Outcome::Failed(format!("timed out after {}", format_duration(*limit)))
+            }
+        },
     }
-    results
+}
+
+/// `90s`, `10m`, `1h30m`...
+fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut out = String::new();
+    for (value, unit) in [(h, "h"), (m, "m"), (s, "s")] {
+        if value > 0 {
+            out.push_str(&format!("{value}{unit}"));
+        }
+    }
+    if out.is_empty() {
+        out = format!("{}ms", duration.as_millis());
+    }
+    out
 }
 
 fn clone_url(project: &Project, protocol: CloneProtocol) -> &str {
@@ -104,26 +169,65 @@ fn clone_url(project: &Project, protocol: CloneProtocol) -> &str {
 }
 
 async fn clone_one(dest: &Path, url: &str) -> Outcome {
-    match fs::symlink_metadata(dest) {
+    let replace_empty_dir = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.is_dir() => match is_empty_dir(dest) {
-            Ok(true) => {}
+            Ok(true) => true,
             Ok(false) => {
                 return Outcome::Skipped("folder exists and is not a git repository".into());
             }
             Err(err) => return Outcome::Failed(format!("cannot read folder: {err}")),
         },
         Ok(_) => return Outcome::Skipped("a file is in the way".into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Outcome::Failed(format!("cannot read folder: {err}")),
-    }
-    if let Some(parent) = dest.parent()
-        && let Err(err) = fs::create_dir_all(parent)
-    {
+    };
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return Outcome::Failed(format!("invalid destination {}", dest.display()));
+    };
+    if let Err(err) = fs::create_dir_all(parent) {
         return Outcome::Failed(format!("cannot create {}: {err}", parent.display()));
     }
-    match git::clone(url, dest).await {
-        Ok(()) => Outcome::Cloned,
-        Err(err) => Outcome::Failed(err.to_string()),
+
+    let tmp = temp_clone_dir(parent, &name.to_string_lossy());
+    if let Err(err) = remove_dir_if_exists(&tmp) {
+        return Outcome::Failed(format!("cannot remove leftover {}: {err}", tmp.display()));
+    }
+    // Removes the temporary folder on failure, timeout or Ctrl-C (best effort:
+    // a leftover is hidden from discovery and removed by the next attempt).
+    let mut guard = RemoveOnDrop(Some(tmp.clone()));
+
+    if let Err(err) = git::clone(url, &tmp).await {
+        return Outcome::Failed(err.to_string());
+    }
+    if replace_empty_dir && let Err(err) = fs::remove_dir(dest) {
+        return Outcome::Failed(format!("cannot replace empty folder: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        return Outcome::Failed(format!("cannot move the clone into place: {err}"));
+    }
+    guard.0 = None;
+    Outcome::Cloned
+}
+
+/// Hidden sibling folder used while cloning `name`.
+fn temp_clone_dir(parent: &Path, name: &str) -> PathBuf {
+    parent.join(format!(".{name}.gg-clone"))
+}
+
+fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -154,6 +258,11 @@ mod tests {
             state: EntryState::NotCloned(Box::new(project(url, url))),
         }
     }
+
+    const PARALLEL: engine::Options = engine::Options {
+        jobs: 4,
+        timeout: None,
+    };
 
     fn outcomes(results: &[RepoResult]) -> Vec<(&str, &Outcome)> {
         results
@@ -188,8 +297,8 @@ mod tests {
         ];
 
         let mut progress = Vec::new();
-        let results = clone_missing(&entries, CloneProtocol::Ssh, |done, total, _| {
-            progress.push((done, total));
+        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |p, _| {
+            progress.push((p.done, p.total));
         })
         .await;
 
@@ -204,6 +313,53 @@ mod tests {
         assert!(ws.join("g/empty/.git").is_dir());
         assert!(!ws.join("g/broken").exists());
         assert!(!ws.join("g/occupied/.git").exists());
+        // No temporary clone folder left behind.
+        assert!(!ws.join("g/.broken.gg-clone").exists());
+        assert!(!ws.join("g/.empty.gg-clone").exists());
+        assert!(!ws.join("g/deep/nested/.a.gg-clone").exists());
+    }
+
+    #[tokio::test]
+    async fn removes_leftover_temporary_folder() {
+        let tmp = TempDir::new().unwrap();
+        let good = bare_repo(&tmp.path().join("remote"), "good");
+        let ws = tmp.path().join("ws");
+        let leftover = temp_clone_dir(&ws.join("g"), "a");
+        fs::create_dir_all(leftover.join(".git")).unwrap();
+
+        let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
+        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {}).await;
+        assert_eq!(results[0].outcome, Outcome::Cloned);
+        assert!(ws.join("g/a/README").is_file());
+        assert!(!leftover.exists());
+    }
+
+    #[tokio::test]
+    async fn timed_out_clone_leaves_nothing_visible() {
+        let tmp = TempDir::new().unwrap();
+        let good = bare_repo(&tmp.path().join("remote"), "good");
+        let ws = tmp.path().join("ws");
+        let options = engine::Options {
+            jobs: 1,
+            timeout: Some(Duration::from_millis(1)),
+        };
+        let entries = [not_cloned(&ws, "g/a", good.to_str().unwrap())];
+        let results = clone_missing(&entries, CloneProtocol::Ssh, options, |_, _| {}).await;
+        assert_eq!(
+            results[0].outcome,
+            Outcome::Failed("timed out after 1ms".into())
+        );
+        assert!(!ws.join("g/a").exists());
+        let discovered = crate::workspace::discover(&ws, "g").unwrap();
+        assert!(discovered.repos.is_empty());
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(Duration::from_secs(600)), "10m");
+        assert_eq!(format_duration(Duration::from_secs(5400)), "1h30m");
+        assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
+        assert_eq!(format_duration(Duration::from_millis(5)), "5ms");
     }
 
     #[tokio::test]
@@ -213,7 +369,8 @@ mod tests {
         let results = clone_missing(
             &[not_cloned(tmp.path(), "p", "unused")],
             CloneProtocol::Ssh,
-            |_, _, _| {},
+            PARALLEL,
+            |_, _| {},
         )
         .await;
         assert!(matches!(&results[0].outcome, Outcome::Skipped(m) if m.contains("file")));
@@ -233,7 +390,7 @@ mod tests {
             path: PathBuf::from("/nowhere/g/a"),
             state: EntryState::Cloned(Box::new(project("u", "u"))),
         }];
-        let results = clone_missing(&entries, CloneProtocol::Ssh, |_, _, _| {
+        let results = clone_missing(&entries, CloneProtocol::Ssh, PARALLEL, |_, _| {
             panic!("no callback expected")
         })
         .await;
