@@ -20,6 +20,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     config::LoadedConfig,
     engine::{self, Finished},
+    filter::Filter,
     git::RepoStatus,
     local::{self, LocalState},
     workspace::{self, EntryState},
@@ -33,8 +34,12 @@ const MIN_BRANCH_WIDTH: usize = 12;
 /// Room wanted for the last column (age and summary).
 const LAST_COLUMN_ROOM: usize = 20;
 
-pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCode> {
-    let ws = super::open_workspace(loaded, refresh).await?;
+pub async fn run(
+    loaded: &LoadedConfig,
+    refresh: bool,
+    filter: &Filter,
+) -> anyhow::Result<ExitCode> {
+    let ws = super::open_workspace(loaded, refresh, filter).await?;
 
     // Local reads: disk and CPU bound, one per core.
     let options = engine::Options {
@@ -94,12 +99,15 @@ pub async fn run(loaded: &LoadedConfig, refresh: bool) -> anyhow::Result<ExitCod
         .then(|| ratatui::crossterm::terminal::size().ok())
         .flatten()
         .map(|(columns, _)| usize::from(columns));
-    let footer = format!(
+    let mut footer = format!(
         "{} ({}): {}",
         ws.group.full_path,
         ws.root.join(group_folder).display(),
         counts.summary()
     );
+    if ws.filtered_out > 0 {
+        footer.push_str(&format!(" ({} filtered out)", ws.filtered_out));
+    }
     let printed = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(io::stdout().lock());
         write_table(&mut out, &rows, width)?;

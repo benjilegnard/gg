@@ -50,6 +50,10 @@ Every command accepts filters:
 --set frontend               # named filter set from config
 ```
 
+- `--filter` paths are relative to the root group, case-insensitive. A group selects everything below it (`--filter backend`), `*` stays in one segment, `**` crosses them, and a glob without `/` matches at any depth (`--filter "api-*"` finds `backend/api-gateway`).
+- `--name` matches the GitLab project name or its path slug.
+- A repeated flag means "any of them" (`--topic java --topic go`); different flags must all match (`--filter backend --topic go`).
+
 In the TUI, multi-select repos with `space` and apply an action to the selection.
 
 ### Mass changes & merge request campaigns

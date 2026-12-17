@@ -59,15 +59,15 @@ pub enum OutputFormat {
 #[derive(Debug, Default, Args)]
 #[command(next_help_heading = "Filters")]
 pub struct Filters {
-    /// Group path glob (e.g. "backend/**")
+    /// Path glob under the root group, repeatable (e.g. "backend", "backend/api-*", "web-*"): a group selects its subtree, no "/" matches at any depth
     #[arg(long = "filter", global = true, value_name = "GLOB")]
     pub path_globs: Vec<String>,
 
-    /// Repository name regex (e.g. "^api-")
+    /// Project name or path regex (e.g. "^api-")
     #[arg(long, global = true, value_name = "REGEX")]
     pub name: Option<String>,
 
-    /// GitLab topic (repeatable)
+    /// GitLab topic, repeatable (any of them)
     #[arg(long = "topic", global = true, value_name = "TOPIC")]
     pub topics: Vec<String>,
 

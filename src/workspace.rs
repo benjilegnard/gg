@@ -268,6 +268,8 @@ pub struct Workspace {
     pub entries: Vec<Entry>,
     /// Folders that could not be read during discovery.
     pub skipped: Vec<(PathBuf, io::Error)>,
+    /// Entries removed by the filters (see `filter.rs`).
+    pub filtered_out: usize,
 }
 
 impl Workspace {
@@ -310,6 +312,7 @@ impl Workspace {
             subgroups: tree.subgroups,
             entries,
             skipped: discovery.skipped,
+            filtered_out: 0,
         })
     }
 }

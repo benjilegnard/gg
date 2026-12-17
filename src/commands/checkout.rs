@@ -58,11 +58,11 @@ pub fn clone_options(config: &CloneConfig, args: &CheckoutArgs) -> git::CloneOpt
 
 pub async fn run(
     loaded: &LoadedConfig,
-    args: super::RunArgs,
+    args: super::RunArgs<'_>,
     checkout: CheckoutArgs,
 ) -> anyhow::Result<ExitCode> {
     git::version().await?;
-    let ws = super::open_workspace(loaded, args.refresh).await?;
+    let ws = super::open_workspace(loaded, args.refresh, args.filter).await?;
     let options = args.engine_options(loaded);
     let clone_options = clone_options(&loaded.config.clone, &checkout);
     tracing::debug!(?options, ?clone_options, "checkout");

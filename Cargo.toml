@@ -21,9 +21,11 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "attributes"] }
+globset = "0.4"
 humantime-serde = "1.1.1"
 keyring = "4.2.0"
 ratatui = "0.30.2"
+regex = "1"
 reqwest = { version = "0.13.5", features = ["gzip", "json", "query"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }

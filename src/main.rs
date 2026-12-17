@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod config;
 mod engine;
+mod filter;
 mod git;
 // Some endpoints and fields are used by later roadmap items (sync, MRs).
 #[allow(dead_code, unused_imports)]
@@ -45,15 +46,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     logging::init(cli.global.verbose);
 
     let loaded = config::load(cli.global.config.as_deref())?;
+    let filter = filter::Filter::new(&cli.filters)?;
     let refresh = cli.global.refresh;
     let run_args = commands::RunArgs {
         refresh,
         jobs: cli.global.jobs,
         fail_fast: cli.global.fail_fast,
+        filter: &filter,
     };
     match command {
         Command::Auth { action } => commands::auth::run(&action, &loaded).await,
-        Command::Status => commands::status::run(&loaded, refresh).await,
+        Command::Status => commands::status::run(&loaded, refresh, &filter).await,
         Command::Checkout {
             depth,
             filter,
