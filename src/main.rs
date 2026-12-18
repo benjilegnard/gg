@@ -53,10 +53,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         jobs: cli.global.jobs,
         fail_fast: cli.global.fail_fast,
         filter: &filter,
+        output: cli.global.output,
     };
     match command {
-        Command::Auth { action } => commands::auth::run(&action, &loaded).await,
-        Command::Status => commands::status::run(&loaded, refresh, &filter).await,
+        Command::Auth { action } => commands::auth::run(&action, &loaded, cli.global.output).await,
+        Command::Status => {
+            commands::status::run(&loaded, refresh, &filter, cli.global.output).await
+        }
         Command::Checkout {
             depth,
             filter,

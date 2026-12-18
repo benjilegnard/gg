@@ -12,7 +12,10 @@ use std::{
     process::ExitCode,
 };
 
+use serde::Serialize;
+
 use crate::{
+    cli::OutputFormat,
     config::LoadedConfig,
     engine::{self, Finished, Progress, Report},
     git::{self, RepoStatus},
@@ -50,7 +53,11 @@ pub async fn run(loaded: &LoadedConfig, args: super::RunArgs<'_>) -> anyhow::Res
         .filter(|e| matches!(e.state, EntryState::NotCloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
+    let text = args.output == OutputFormat::Text;
     let report = pull_all(&ws.entries, options, |progress, result| {
+        if !text {
+            return;
+        }
         // Up to date repositories are the common case: only show the others.
         let line = match &result.outcome {
             Outcome::UpToDate => return,
@@ -65,6 +72,9 @@ pub async fn run(loaded: &LoadedConfig, args: super::RunArgs<'_>) -> anyhow::Res
     })
     .await;
 
+    if !text {
+        return print_json(&ws, &report, not_cloned);
+    }
     if report.results.is_empty() && report.stopped.is_none() {
         println!(
             "Nothing to pull: no cloned repository ({not_cloned} not cloned, see `gg checkout`)."
@@ -94,6 +104,102 @@ pub async fn run(loaded: &LoadedConfig, args: super::RunArgs<'_>) -> anyhow::Res
     let code = super::print_summary(&report, &counts, &failures);
     super::print_cache_note(&ws);
     Ok(code)
+}
+
+/// `gg pull --output json`.
+#[derive(Serialize)]
+struct PullJson<'a> {
+    workspace: super::WorkspaceJson,
+    results: Vec<ResultJson<'a>>,
+    summary: SummaryJson,
+    run: super::RunJson,
+}
+
+#[derive(Serialize)]
+struct ResultJson<'a> {
+    path: &'a str,
+    dir: PathBuf,
+    /// `updated`, `up_to_date`, `skipped` or `failed`.
+    outcome: &'static str,
+    /// Updated branch.
+    branch: Option<&'a str>,
+    /// New commits on the updated branch.
+    commits: Option<u32>,
+    /// Why skipped or failed.
+    message: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SummaryJson {
+    updated: usize,
+    up_to_date: usize,
+    skipped: usize,
+    failed: usize,
+    not_cloned: usize,
+}
+
+fn print_json(
+    ws: &crate::workspace::Workspace,
+    report: &Report<RepoResult>,
+    not_cloned: usize,
+) -> anyhow::Result<ExitCode> {
+    let json = json_output(ws, report, not_cloned);
+    let code = super::exit_code(report.stopped, json.summary.failed > 0);
+    super::print_json(&json)?;
+    Ok(code)
+}
+
+fn json_output<'a>(
+    ws: &'a crate::workspace::Workspace,
+    report: &'a Report<RepoResult>,
+    not_cloned: usize,
+) -> PullJson<'a> {
+    let workspace = super::WorkspaceJson::new(ws);
+    let results: Vec<ResultJson> = report
+        .results
+        .iter()
+        .map(|r| {
+            let mut json = ResultJson {
+                path: workspace.relative(ws, &r.relative_path),
+                dir: ws.root.join(&r.relative_path),
+                outcome: "",
+                branch: None,
+                commits: None,
+                message: None,
+            };
+            match &r.outcome {
+                Outcome::Updated { branch, commits } => {
+                    json.outcome = "updated";
+                    json.branch = Some(branch);
+                    json.commits = Some(*commits);
+                }
+                Outcome::UpToDate => json.outcome = "up_to_date",
+                Outcome::Skipped(m) => {
+                    json.outcome = "skipped";
+                    json.message = Some(m);
+                }
+                Outcome::Failed(m) => {
+                    json.outcome = "failed";
+                    json.message = Some(m);
+                }
+            }
+            json
+        })
+        .collect();
+    let count = |name| results.iter().filter(|r| r.outcome == name).count();
+    let summary = SummaryJson {
+        updated: count("updated"),
+        up_to_date: count("up_to_date"),
+        skipped: count("skipped"),
+        failed: count("failed"),
+        not_cloned,
+    };
+    PullJson {
+        run: super::RunJson::new(report),
+        workspace,
+        results,
+        summary,
+    }
 }
 
 struct Job {
@@ -203,6 +309,49 @@ fn decide(branch: &str, status: &RepoStatus) -> Decision {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn json_output_schema() {
+        let ws = crate::commands::test_support::workspace(vec![]);
+        let report = engine::Report {
+            results: vec![
+                RepoResult {
+                    relative_path: "platform/a".into(),
+                    outcome: Outcome::Updated {
+                        branch: "main".into(),
+                        commits: 2,
+                    },
+                },
+                RepoResult {
+                    relative_path: "platform/b".into(),
+                    outcome: Outcome::UpToDate,
+                },
+                RepoResult {
+                    relative_path: "platform/c".into(),
+                    outcome: Outcome::Skipped("detached HEAD".into()),
+                },
+            ],
+            not_run: 0,
+            interrupted: 0,
+            stopped: None,
+            elapsed: std::time::Duration::from_millis(250),
+        };
+        let json = serde_json::to_value(json_output(&ws, &report, 5)).unwrap();
+        assert_eq!(
+            json["results"],
+            serde_json::json!([
+                {"path": "a", "dir": "/ws/platform/a", "outcome": "updated", "branch": "main", "commits": 2, "message": null},
+                {"path": "b", "dir": "/ws/platform/b", "outcome": "up_to_date", "branch": null, "commits": null, "message": null},
+                {"path": "c", "dir": "/ws/platform/c", "outcome": "skipped", "branch": null, "commits": null, "message": "detached HEAD"}
+            ])
+        );
+        assert_eq!(
+            json["summary"],
+            serde_json::json!({"updated": 1, "up_to_date": 1, "skipped": 1, "failed": 0, "not_cloned": 5})
+        );
+        assert_eq!(json["run"]["elapsed_seconds"], 0.25);
+        assert_eq!(json["workspace"]["folder"], "/ws/platform");
+    }
     use super::*;
     use crate::git::tests::{bare_repo, commit_file, push_commit, run_git};
     use std::fs;

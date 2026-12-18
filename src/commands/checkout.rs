@@ -14,7 +14,10 @@ use std::{
     process::ExitCode,
 };
 
+use serde::Serialize;
+
 use crate::{
+    cli::OutputFormat,
     config::{CloneConfig, CloneProtocol, LoadedConfig},
     engine::{self, Finished, Progress, Report},
     git,
@@ -73,7 +76,9 @@ pub async fn run(
         .filter(|e| matches!(e.state, EntryState::Cloned(_)))
         .count();
     let width = ws.entries.len().to_string().len();
+    let text = args.output == OutputFormat::Text;
     if let Some(description) = clone_options.describe()
+        && text
         && ws
             .entries
             .iter()
@@ -87,6 +92,9 @@ pub async fn run(
         &clone_options,
         options,
         |progress, result| {
+            if !text {
+                return;
+            }
             let line = match &result.outcome {
                 Outcome::Cloned => format!("✓ {}", result.relative_path),
                 Outcome::Failed(reason) => format!("✗ {}: {reason}", result.relative_path),
@@ -97,6 +105,9 @@ pub async fn run(
     )
     .await;
 
+    if !text {
+        return print_json(&ws, &report, already);
+    }
     if report.results.is_empty() && report.stopped.is_none() {
         println!("Nothing to clone: all {already} projects are already cloned.");
         super::print_cache_note(&ws);
@@ -120,6 +131,81 @@ pub async fn run(
     let code = super::print_summary(&report, &counts, &failures);
     super::print_cache_note(&ws);
     Ok(code)
+}
+
+/// `gg checkout --output json`.
+#[derive(Serialize)]
+struct CheckoutJson<'a> {
+    workspace: super::WorkspaceJson,
+    results: Vec<ResultJson<'a>>,
+    summary: SummaryJson,
+    run: super::RunJson,
+}
+
+#[derive(Serialize)]
+struct ResultJson<'a> {
+    path: &'a str,
+    dir: PathBuf,
+    /// `cloned`, `failed` or `skipped`.
+    outcome: &'static str,
+    message: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SummaryJson {
+    cloned: usize,
+    failed: usize,
+    skipped: usize,
+    already_cloned: usize,
+}
+
+fn print_json(
+    ws: &crate::workspace::Workspace,
+    report: &Report<RepoResult>,
+    already: usize,
+) -> anyhow::Result<ExitCode> {
+    let json = json_output(ws, report, already);
+    let code = super::exit_code(report.stopped, json.summary.failed > 0);
+    super::print_json(&json)?;
+    Ok(code)
+}
+
+fn json_output<'a>(
+    ws: &'a crate::workspace::Workspace,
+    report: &'a Report<RepoResult>,
+    already: usize,
+) -> CheckoutJson<'a> {
+    let workspace = super::WorkspaceJson::new(ws);
+    let results: Vec<ResultJson> = report
+        .results
+        .iter()
+        .map(|r| {
+            let (outcome, message) = match &r.outcome {
+                Outcome::Cloned => ("cloned", None),
+                Outcome::Failed(m) => ("failed", Some(m.as_str())),
+                Outcome::Skipped(m) => ("skipped", Some(m.as_str())),
+            };
+            ResultJson {
+                path: workspace.relative(ws, &r.relative_path),
+                dir: ws.root.join(&r.relative_path),
+                outcome,
+                message,
+            }
+        })
+        .collect();
+    let count = |name| results.iter().filter(|r| r.outcome == name).count();
+    let summary = SummaryJson {
+        cloned: count("cloned"),
+        failed: count("failed"),
+        skipped: count("skipped"),
+        already_cloned: already,
+    };
+    CheckoutJson {
+        run: super::RunJson::new(report),
+        workspace,
+        results,
+        summary,
+    }
 }
 
 /// A clone to do.
@@ -254,6 +340,41 @@ fn is_empty_dir(dir: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn json_output_schema() {
+        let ws = crate::commands::test_support::workspace(vec![]);
+        let report = engine::Report {
+            results: vec![
+                RepoResult {
+                    relative_path: "platform/a".into(),
+                    outcome: Outcome::Cloned,
+                },
+                RepoResult {
+                    relative_path: "platform/b".into(),
+                    outcome: Outcome::Failed("boom".into()),
+                },
+            ],
+            not_run: 0,
+            interrupted: 0,
+            stopped: None,
+            elapsed: std::time::Duration::from_millis(250),
+        };
+        let json = serde_json::to_value(json_output(&ws, &report, 5)).unwrap();
+        assert_eq!(
+            json["results"],
+            serde_json::json!([
+                {"path": "a", "dir": "/ws/platform/a", "outcome": "cloned", "message": null},
+                {"path": "b", "dir": "/ws/platform/b", "outcome": "failed", "message": "boom"}
+            ])
+        );
+        assert_eq!(
+            json["summary"],
+            serde_json::json!({"cloned": 1, "failed": 1, "skipped": 0, "already_cloned": 5})
+        );
+        assert_eq!(json["run"]["elapsed_seconds"], 0.25);
+        assert_eq!(json["workspace"]["folder"], "/ws/platform");
+    }
     use super::*;
     use crate::git::tests::bare_repo;
     use std::path::PathBuf;

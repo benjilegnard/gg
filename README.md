@@ -33,7 +33,7 @@ gg auth login         # store the gitlab token in the system keyring (also: logo
 - Ctrl-C finishes the running repos and prints the summary, a second Ctrl-C quits immediately
 - Per-repo timeouts, retries on network errors
 - Last run results are persisted: `gg run --only-failed` to retry
-- Per-repo logs, `--output json` for scripting
+- Per-repo logs, `--output json` (`-o json`) for scripting: one JSON document on stdout (warnings stay on stderr, same exit codes), e.g. `gg status -o json | jq -r '.repositories[] | select(.local.behind > 0) | .dir'`
 - `-v` / `-vv` / `-vvv` for more details on stderr, or `GG_LOG=<filter>` (e.g. `GG_LOG=gg::gitlab=debug`)
 
 ### Filtering & targeting

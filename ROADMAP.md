@@ -32,7 +32,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch` (local state read only when needed, reused by `gg status`; local-only repos included)
 - [x] Content filters: `--has-file`, `--contains` (tracked files from the index / `git grep -q -I -E`, checked last)
 - [x] Named filter sets in config (`--set`) (`[sets.<name>]` with the flag names as keys; combined with flags and other sets, all must match)
-- [ ] `--output json` on all commands
+- [x] `--output json` on all commands (`status`, `checkout`, `pull`, `auth`; one document on stdout, stable output structs, repos with `path` + `dir`)
 
 ## 3. Run
 

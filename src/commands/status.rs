@@ -10,19 +10,22 @@
 
 use std::{
     io::{self, IsTerminal, Write},
+    path::Path,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use serde::Serialize;
+
 use crate::{
+    cli::OutputFormat,
     config::LoadedConfig,
-    engine,
     filter::Filter,
     git::RepoStatus,
-    local::LocalState,
-    workspace::{self, EntryState},
+    local::{LocalState, StateSlot},
+    workspace::{self, EntryState, Workspace},
 };
 
 /// Long branch names are cut, so that they do not widen the whole column.
@@ -37,12 +40,20 @@ pub async fn run(
     loaded: &LoadedConfig,
     refresh: bool,
     filter: &Filter,
+    output: OutputFormat,
 ) -> anyhow::Result<ExitCode> {
     let (ws, states) = super::open_workspace(loaded, refresh, filter).await?;
     let (states, stopped) = match states {
         Some(states) => (states, None),
         None => super::read_states(&ws.entries, loaded.config.run.timeout()).await,
     };
+
+    if output == OutputFormat::Json {
+        let json = StatusJson::new(&ws, &states);
+        let code = super::exit_code(stopped, json.summary.failed > 0);
+        super::print_json(&json)?;
+        return Ok(code);
+    }
 
     let group_folder = workspace::group_folder(&ws.group.full_path);
     let prefix = format!("{group_folder}/");
@@ -92,13 +103,128 @@ pub async fn run(
     }
     super::print_cache_note(&ws);
 
-    Ok(if stopped == Some(engine::Stop::Interrupted) {
-        ExitCode::from(130)
-    } else if counts.failed > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(super::exit_code(stopped, counts.failed > 0))
+}
+
+/// `gg status --output json`.
+#[derive(Serialize)]
+struct StatusJson<'a> {
+    workspace: super::WorkspaceJson,
+    repositories: Vec<RepositoryJson<'a>>,
+    summary: SummaryJson,
+}
+
+#[derive(Serialize)]
+struct RepositoryJson<'a> {
+    /// Relative to the root group folder.
+    path: &'a str,
+    dir: &'a Path,
+    /// `cloned`, `not_cloned` or `local_only`.
+    state: &'static str,
+    /// GitLab project, `null` for local-only folders.
+    project: Option<super::ProjectJson<'a>>,
+    /// Local git state, `null` when not on disk or not readable.
+    local: Option<LocalJson<'a>>,
+    /// Why the local state could not be read.
+    error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct LocalJson<'a> {
+    /// `null` when HEAD is detached.
+    branch: Option<&'a str>,
+    upstream: Option<&'a str>,
+    /// `null` without upstream or when it is gone.
+    ahead: Option<u32>,
+    behind: Option<u32>,
+    /// Changed tracked files.
+    changes: u32,
+    last_commit: Option<CommitJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct CommitJson<'a> {
+    id: &'a str,
+    summary: &'a str,
+    author: &'a str,
+    /// Seconds since the Unix epoch.
+    time: i64,
+}
+
+#[derive(Serialize)]
+struct SummaryJson {
+    cloned: usize,
+    not_cloned: usize,
+    local_only: usize,
+    behind: usize,
+    ahead: usize,
+    with_changes: usize,
+    failed: usize,
+}
+
+impl<'a> StatusJson<'a> {
+    fn new(ws: &'a Workspace, states: &'a [StateSlot]) -> StatusJson<'a> {
+        let workspace = super::WorkspaceJson::new(ws);
+        let mut counts = Counts::default();
+        let repositories = ws
+            .entries
+            .iter()
+            .zip(states)
+            .map(|(entry, state)| {
+                counts.add(&entry.state, state.as_ref());
+                let (state_name, project) = match &entry.state {
+                    EntryState::Cloned(p) => ("cloned", Some(super::ProjectJson::new(p))),
+                    EntryState::NotCloned(p) => ("not_cloned", Some(super::ProjectJson::new(p))),
+                    EntryState::LocalOnly => ("local_only", None),
+                };
+                let (local, error) = match state {
+                    Some(Ok(state)) => (Some(LocalJson::new(state)), None),
+                    Some(Err(err)) => (None, Some(err.as_str())),
+                    None => (None, None),
+                };
+                RepositoryJson {
+                    path: workspace.relative(ws, &entry.relative_path),
+                    dir: &entry.path,
+                    state: state_name,
+                    project,
+                    local,
+                    error,
+                }
+            })
+            .collect();
+        StatusJson {
+            workspace,
+            repositories,
+            summary: SummaryJson {
+                cloned: counts.cloned,
+                not_cloned: counts.not_cloned,
+                local_only: counts.local_only,
+                behind: counts.behind,
+                ahead: counts.ahead,
+                with_changes: counts.dirty,
+                failed: counts.failed,
+            },
+        }
+    }
+}
+
+impl<'a> LocalJson<'a> {
+    fn new(state: &'a LocalState) -> LocalJson<'a> {
+        let status = &state.status;
+        LocalJson {
+            branch: status.branch.as_deref(),
+            upstream: status.upstream.as_deref(),
+            ahead: status.ahead_behind.map(|(ahead, _)| ahead),
+            behind: status.ahead_behind.map(|(_, behind)| behind),
+            changes: status.changes,
+            last_commit: state.last_commit.as_ref().map(|c| CommitJson {
+                id: &c.short_id,
+                summary: &c.summary,
+                author: &c.author,
+                time: c.time,
+            }),
+        }
+    }
 }
 
 /// One table line. Notes (not cloned, errors) go in the last column, which is
@@ -398,6 +524,64 @@ mod tests {
             "ssh_url_to_repo": "s", "http_url_to_repo": "h", "web_url": "w"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn json_output() {
+        use crate::commands::test_support::{project as gitlab_project, workspace};
+        let ws = workspace(vec![
+            (
+                "platform/api",
+                EntryState::Cloned(gitlab_project("acme/platform/api", &["java"])),
+            ),
+            (
+                "platform/web",
+                EntryState::NotCloned(gitlab_project("acme/platform/web", &[])),
+            ),
+            ("platform/tool", EntryState::LocalOnly),
+        ]);
+        let states = vec![
+            Some(Ok(state(
+                status(Some("origin/main"), Some((1, 2)), 3),
+                "Fix",
+                1_700_000_000,
+            ))),
+            None,
+            Some(Err("cannot read".to_string())),
+        ];
+        let json = serde_json::to_value(StatusJson::new(&ws, &states)).unwrap();
+        assert_eq!(json["workspace"]["group"], "acme/platform");
+        assert_eq!(
+            json["repositories"][0],
+            serde_json::json!({
+                "path": "api", "dir": "/ws/platform/api", "state": "cloned",
+                "project": {
+                    "id": 7, "name": "api", "path_with_namespace": "acme/platform/api",
+                    "default_branch": "main", "web_url": "https://h/x",
+                    "ssh_url": "git@h:x.git", "http_url": "https://h/x.git", "topics": ["java"]
+                },
+                "local": {
+                    "branch": "main", "upstream": "origin/main", "ahead": 1, "behind": 2,
+                    "changes": 3,
+                    "last_commit": {
+                        "id": "abcd1234", "summary": "Fix", "author": "me", "time": 1_700_000_000
+                    }
+                },
+                "error": null
+            })
+        );
+        assert_eq!(json["repositories"][1]["state"], "not_cloned");
+        assert!(json["repositories"][1]["local"].is_null());
+        assert_eq!(json["repositories"][2]["state"], "local_only");
+        assert!(json["repositories"][2]["project"].is_null());
+        assert_eq!(json["repositories"][2]["error"], "cannot read");
+        assert_eq!(
+            json["summary"],
+            serde_json::json!({
+                "cloned": 1, "not_cloned": 1, "local_only": 1, "behind": 1, "ahead": 1,
+                "with_changes": 1, "failed": 1
+            })
+        );
     }
 
     #[test]

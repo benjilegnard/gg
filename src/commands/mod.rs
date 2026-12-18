@@ -8,9 +8,11 @@ pub mod status;
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use anyhow::bail;
+use serde::Serialize;
 
 use crate::{
     auth as token, cache,
+    cli::OutputFormat,
     config::LoadedConfig,
     engine::{self, Finished, Stop},
     filter::{self, Filter},
@@ -182,6 +184,123 @@ pub async fn read_states(
 }
 
 /// Note printed after the output when the GitLab tree came from the cache.
+/// Print `value` as JSON on stdout. A closed pipe (`| head`) is not an error.
+pub fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let written = serde_json::to_writer_pretty(&mut out, value)
+        .map_err(std::io::Error::from)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
+    match written {
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+/// Workspace information in JSON outputs.
+#[derive(Debug, Serialize)]
+pub struct WorkspaceJson {
+    /// Root group, e.g. `acme/platform`.
+    pub group: String,
+    /// Absolute folder of the root group.
+    pub folder: PathBuf,
+    /// Where the GitLab tree comes from: `api` or `cache`.
+    pub source: &'static str,
+    /// Age of the cached GitLab tree, `null` when fetched from the API.
+    pub cache_age_seconds: Option<u64>,
+    /// Entries removed by the filters.
+    pub filtered_out: usize,
+}
+
+impl WorkspaceJson {
+    pub fn new(ws: &Workspace) -> WorkspaceJson {
+        let (source, cache_age_seconds) = match ws.origin {
+            workspace::TreeOrigin::Fetched => ("api", None),
+            workspace::TreeOrigin::Cached { age } => ("cache", Some(age.as_secs())),
+        };
+        WorkspaceJson {
+            group: ws.group.full_path.clone(),
+            folder: ws.root.join(workspace::group_folder(&ws.group.full_path)),
+            source,
+            cache_age_seconds,
+            filtered_out: ws.filtered_out,
+        }
+    }
+
+    /// Path relative to the root group folder, from a workspace relative path.
+    pub fn relative<'a>(&self, ws: &Workspace, relative_path: &'a str) -> &'a str {
+        let folder = workspace::group_folder(&ws.group.full_path);
+        relative_path
+            .strip_prefix(folder)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(relative_path)
+    }
+}
+
+/// GitLab project in JSON outputs.
+#[derive(Debug, Serialize)]
+pub struct ProjectJson<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub path_with_namespace: &'a str,
+    pub default_branch: Option<&'a str>,
+    pub web_url: &'a str,
+    pub ssh_url: &'a str,
+    pub http_url: &'a str,
+    pub topics: &'a [String],
+}
+
+impl<'a> ProjectJson<'a> {
+    pub fn new(project: &'a gitlab::Project) -> ProjectJson<'a> {
+        ProjectJson {
+            id: project.id,
+            name: &project.name,
+            path_with_namespace: &project.path_with_namespace,
+            default_branch: project.default_branch.as_deref(),
+            web_url: &project.web_url,
+            ssh_url: &project.ssh_url_to_repo,
+            http_url: &project.http_url_to_repo,
+            topics: &project.topics,
+        }
+    }
+}
+
+/// Run information in JSON outputs (commands using the engine).
+#[derive(Debug, Serialize)]
+pub struct RunJson {
+    /// `null`, `fail_fast` or `interrupted`.
+    pub stopped: Option<&'static str>,
+    pub not_run: usize,
+    pub interrupted: usize,
+    pub elapsed_seconds: f64,
+}
+
+impl RunJson {
+    pub fn new<R>(report: &engine::Report<R>) -> RunJson {
+        RunJson {
+            stopped: report.stopped.map(|stop| match stop {
+                Stop::FailFast => "fail_fast",
+                Stop::Interrupted => "interrupted",
+            }),
+            not_run: report.not_run,
+            interrupted: report.interrupted,
+            elapsed_seconds: (report.elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
+        }
+    }
+}
+
+/// Exit code of a run: 130 when interrupted, 1 when something failed.
+pub fn exit_code(stopped: Option<Stop>, failed: bool) -> ExitCode {
+    if stopped == Some(Stop::Interrupted) {
+        ExitCode::from(130)
+    } else if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 pub fn print_cache_note(ws: &Workspace) {
     if let crate::workspace::TreeOrigin::Cached { age } = ws.origin {
         println!(
@@ -198,6 +317,7 @@ pub struct RunArgs<'a> {
     pub jobs: Option<u16>,
     pub fail_fast: bool,
     pub filter: &'a Filter,
+    pub output: OutputFormat,
 }
 
 impl RunArgs<'_> {
@@ -236,12 +356,50 @@ pub fn print_summary<R>(
         ),
         None => {}
     }
-    if report.stopped == Some(Stop::Interrupted) {
-        ExitCode::from(130)
-    } else if failures.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    exit_code(report.stopped, !failures.is_empty())
+}
+
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    pub fn project(path_with_namespace: &str, topics: &[&str]) -> Box<gitlab::Project> {
+        let path = path_with_namespace.rsplit('/').next().unwrap();
+        Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": 7, "name": path, "path": path, "path_with_namespace": path_with_namespace,
+                "default_branch": "main", "ssh_url_to_repo": "git@h:x.git",
+                "http_url_to_repo": "https://h/x.git", "web_url": "https://h/x", "topics": topics
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Workspace `/ws`, root group `acme/platform` (folder `platform`), from
+    /// the GitLab cache (2 minutes old), 3 entries filtered out.
+    pub fn workspace(entries: Vec<(&str, EntryState)>) -> Workspace {
+        Workspace {
+            origin: workspace::TreeOrigin::Cached {
+                age: Duration::from_secs(120),
+            },
+            root: PathBuf::from("/ws"),
+            group: serde_json::from_value(serde_json::json!({
+                "id": 1, "name": "platform", "path": "platform",
+                "full_path": "acme/platform", "parent_id": null, "web_url": "w"
+            }))
+            .unwrap(),
+            subgroups: vec![],
+            entries: entries
+                .into_iter()
+                .map(|(relative, state)| Entry {
+                    relative_path: relative.to_string(),
+                    path: PathBuf::from("/ws").join(relative),
+                    state,
+                })
+                .collect(),
+            skipped: vec![],
+            filtered_out: 3,
+        }
     }
 }
 
@@ -295,6 +453,33 @@ mod tests {
         assert!(states[1].is_none(), "not cloned: not read");
         assert!(matches!(&states[2], Some(Ok(s)) if s.last_commit.is_none()));
         assert!(matches!(&states[3], Some(Err(_))), "folder missing on disk");
+    }
+
+    #[test]
+    fn workspace_and_run_json() {
+        let ws = test_support::workspace(vec![]);
+        let json = WorkspaceJson::new(&ws);
+        assert_eq!(
+            serde_json::to_value(&json).unwrap(),
+            serde_json::json!({
+                "group": "acme/platform", "folder": "/ws/platform", "source": "cache",
+                "cache_age_seconds": 120, "filtered_out": 3
+            })
+        );
+        assert_eq!(json.relative(&ws, "platform/backend/api"), "backend/api");
+        let run = RunJson::new(&report(Some(Stop::FailFast)));
+        assert_eq!(
+            serde_json::to_value(&run).unwrap(),
+            serde_json::json!({
+                "stopped": "fail_fast", "not_run": 2, "interrupted": 1, "elapsed_seconds": 1.5
+            })
+        );
+        assert_eq!(exit_code(None, false), ExitCode::SUCCESS);
+        assert_eq!(exit_code(None, true), ExitCode::FAILURE);
+        assert_eq!(
+            exit_code(Some(Stop::Interrupted), false),
+            ExitCode::from(130)
+        );
     }
 
     #[test]
