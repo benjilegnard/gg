@@ -48,6 +48,7 @@ gg run --dirty -o json -c "git diff --stat"       # output per repo in JSON
 - Variables: `GG_REPO_PATH`, `GG_REPO_DIR`, and for GitLab projects `GG_PROJECT_ID`, `GG_PROJECT_NAME`, `GG_PROJECT_PATH`, `GG_DEFAULT_BRANCH`, `GG_WEB_URL`.
 - stdout and stderr are captured together and printed as one block per repository when it finishes (up to 1 MiB per repository). A non-zero exit code counts as a failure.
 - The per-repo timeout (`[run] timeout`) kills the whole process tree of the command. Ctrl-C is passed to the running commands, then the summary is printed.
+- Logs: the full output of each repository (not limited to 1 MiB) is written to `~/.local/state/gg/logs/<date-time>/<repo path>.log` (`$XDG_STATE_HOME` if set), with the command, folder, start time and exit code. `~/.local/state/gg/logs/latest` points to the last run, the last `[run] keep_logs` runs are kept (default 10, `0` disables the logs). Files are only readable by you.
 
 ### Filtering & targeting
 
@@ -167,6 +168,7 @@ max_age = "24h"
 [run]
 jobs = 8 # repos processed at once (--jobs), keep it under sshd MaxStartups (10 by default)
 timeout = "10m" # per-repo timeout, "0s" for none
+keep_logs = 10 # gg run logs: runs kept in ~/.local/state/gg/logs/, 0 = no logs
 
 # named filter sets: gg status --set frontend
 # keys: filter, name, topic, not_cloned, dirty, behind, on_branch, has_file, contains

@@ -149,6 +149,13 @@ pub struct RunConfig {
     /// Per-repository time limit (e.g. `"10m"`), `"0s"` for no limit.
     #[serde(default = "default_timeout", with = "humantime_serde")]
     pub timeout: Duration,
+    /// `gg run` log folders kept (one per run), `0` to disable the logs.
+    #[serde(default = "default_keep_logs")]
+    pub keep_logs: usize,
+}
+
+fn default_keep_logs() -> usize {
+    10
 }
 
 impl Default for RunConfig {
@@ -156,6 +163,7 @@ impl Default for RunConfig {
         RunConfig {
             jobs: default_jobs(),
             timeout: default_timeout(),
+            keep_logs: default_keep_logs(),
         }
     }
 }
@@ -466,6 +474,13 @@ mod tests {
         let err = parse(&content).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
         assert!(err.to_string().contains("clone.filter"), "{err}");
+    }
+
+    #[test]
+    fn keep_logs() {
+        assert_eq!(parse(VALID).unwrap().run.keep_logs, 10);
+        let content = format!("{VALID}\n[run]\nkeep_logs = 0\n");
+        assert_eq!(parse(&content).unwrap().run.keep_logs, 0);
     }
 
     #[test]

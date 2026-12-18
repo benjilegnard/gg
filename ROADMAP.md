@@ -37,7 +37,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 ## 3. Run
 
 - [x] `gg run --command`: parallel command execution with filters (`sh -c`, `GG_*` variables, merged output per repo, `--quiet`, process group killed on timeout, Ctrl-C forwarded)
-- [ ] Per-repo log files
+- [x] Per-repo log files (`gg run`: `$XDG_STATE_HOME/gg/logs/<run>/<repo>.log`, full output, `latest` link, `[run] keep_logs` default 10)
 - [ ] Persist last run results, `--only-failed` to retry
 - [ ] `--worktree`: run in a temporary git worktree
 - [ ] `gg grep`: cross-repo search (ripgrep), results grouped by repo

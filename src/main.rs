@@ -11,6 +11,7 @@ mod git;
 mod gitlab;
 mod local;
 mod logging;
+mod runlog;
 mod tui;
 mod workspace;
 

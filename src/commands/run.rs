@@ -25,6 +25,7 @@ use crate::{
     config::LoadedConfig,
     engine::{self, Finished, Progress, Report},
     gitlab::Project,
+    runlog::{self, RepoLog, RunLogs},
     workspace::{Entry, EntryState, Workspace},
 };
 
@@ -84,6 +85,8 @@ pub struct RepoResult {
     pub output: Vec<u8>,
     pub truncated: bool,
     pub elapsed: Duration,
+    /// Full output, see `runlog.rs`.
+    pub log: Option<PathBuf>,
 }
 
 pub async fn run(
@@ -101,10 +104,12 @@ pub async fn run(
     let text = args.output == OutputFormat::Text;
     let width = ws.entries.len().to_string().len();
 
+    let logs = open_logs(loaded.config.run.keep_logs);
     let forwarder = tokio::spawn(forward_interrupts());
     let report = run_all(
         &ws.entries,
         &run_args.command,
+        logs.as_ref(),
         options,
         |progress, result| {
             if text && !(run_args.quiet && !result.outcome.is_failure()) {
@@ -116,7 +121,8 @@ pub async fn run(
     forwarder.abort();
 
     if !text {
-        let json = json_output(&ws, &report, not_cloned);
+        let mut json = json_output(&ws, &report, not_cloned);
+        json.log_dir = logs.as_ref().map(|logs| logs.dir().to_path_buf());
         let code = super::exit_code(report.stopped, json.summary.failed > 0);
         super::print_json(&json)?;
         return Ok(code);
@@ -144,6 +150,9 @@ pub async fn run(
         counts.push_str(&format!(" ({not_cloned} not cloned)"));
     }
     let code = super::print_summary(&report, &counts, &failures);
+    if let Some(logs) = &logs {
+        println!("Logs: {}", logs.dir().display());
+    }
     super::print_cache_note(&ws);
     Ok(code)
 }
@@ -175,11 +184,31 @@ fn print_block(progress: Progress, width: usize, result: &RepoResult) {
     }
 }
 
+/// Log folder of this run, `None` when disabled (`keep_logs = 0`) or not
+/// available (a warning is logged).
+fn open_logs(keep: usize) -> Option<RunLogs> {
+    if keep == 0 {
+        return None;
+    }
+    let Some(root) = runlog::default_root() else {
+        tracing::warn!("no log folder (XDG_STATE_HOME and HOME are not set): running without logs");
+        return None;
+    };
+    match RunLogs::create(&root, keep, &jiff::ZonedDateTime::now()) {
+        Ok(logs) => Some(logs),
+        Err(err) => {
+            tracing::warn!("cannot create the log folder in {}: {err}", root.display());
+            None
+        }
+    }
+}
+
 /// A command to run.
 struct Job {
     relative_path: String,
     dir: PathBuf,
     env: Vec<(&'static str, String)>,
+    log: Option<PathBuf>,
 }
 
 /// Run `command` in every entry on disk (cloned and local-only). Results are
@@ -187,6 +216,7 @@ struct Job {
 pub async fn run_all(
     entries: &[Entry],
     command: &str,
+    logs: Option<&RunLogs>,
     options: engine::Options,
     mut on_result: impl FnMut(Progress, &RepoResult),
 ) -> Report<RepoResult> {
@@ -202,6 +232,7 @@ pub async fn run_all(
                 relative_path: entry.relative_path.clone(),
                 dir: entry.path.clone(),
                 env: repo_env(entry, project),
+                log: logs.map(|logs| logs.path(&entry.relative_path)),
             })
         })
         .collect();
@@ -211,13 +242,23 @@ pub async fn run_all(
         options,
         |job| {
             let (dir, env, command) = (job.dir.clone(), job.env.clone(), command.to_string());
-            async move { run_one(&dir, &command, &env).await }
+            let (log, relative_path) = (job.log.clone(), job.relative_path.clone());
+            async move { run_one(&dir, &command, &env, log.as_deref(), &relative_path).await }
         },
         |(outcome, ..)| outcome.is_failure(),
         |progress, job, finished| on_result(progress, &repo_result(job, finished)),
     )
     .await
-    .map(|(job, finished)| repo_result(&job, &finished))
+    .map(|(job, finished)| {
+        let result = repo_result(&job, &finished);
+        // A timed out task was dropped before writing the end of its log.
+        if let (Finished::TimedOut(_), Some(log)) = (&finished, &job.log)
+            && let Err(err) = runlog::append_line(log, &result.outcome.reason())
+        {
+            tracing::warn!("cannot write {}: {err}", log.display());
+        }
+        result
+    })
 }
 
 /// Variables describing the repository, for the command.
@@ -256,6 +297,7 @@ fn repo_result(job: &Job, finished: &Finished<TaskResult>) -> RepoResult {
         output,
         truncated,
         elapsed,
+        log: job.log.clone(),
     }
 }
 
@@ -276,9 +318,46 @@ fn shell(command: &str) -> Command {
 
 /// Run `command` in `dir`. Dropping the future (timeout) kills the command
 /// and, on Unix, its whole process group.
-async fn run_one(dir: &Path, command: &str, env: &[(&str, String)]) -> TaskResult {
+async fn run_one(
+    dir: &Path,
+    command: &str,
+    env: &[(&str, String)],
+    log_path: Option<&Path>,
+    relative_path: &str,
+) -> TaskResult {
     let start = Instant::now();
-    let failed = |message: String| (Outcome::Error(message), Vec::new(), false, start.elapsed());
+    let mut log = log_path.and_then(|path| {
+        let started = jiff::ZonedDateTime::now()
+            .strftime("%Y-%m-%d %H:%M:%S %:z")
+            .to_string();
+        let folder = dir.display().to_string();
+        let header = [
+            ("command", command),
+            ("repository", relative_path),
+            ("folder", folder.as_str()),
+            ("started", started.as_str()),
+        ];
+        RepoLog::create(path, &header)
+            .inspect_err(|err| tracing::warn!("cannot create {}: {err}", path.display()))
+            .ok()
+    });
+    let finish_log = |log: Option<RepoLog>, outcome: &Outcome| {
+        if let (Some(log), Some(path)) = (log, log_path) {
+            let line = format!(
+                "{} after {}",
+                outcome.reason(),
+                engine::format_elapsed(start.elapsed())
+            );
+            if let Err(err) = log.finish(&line) {
+                tracing::warn!("cannot write {}: {err}", path.display());
+            }
+        }
+    };
+    let failed = |log: Option<RepoLog>, message: String| {
+        let outcome = Outcome::Error(message);
+        finish_log(log, &outcome);
+        (outcome, Vec::new(), false, start.elapsed())
+    };
     let mut shell = shell(command);
     shell
         .current_dir(dir)
@@ -289,7 +368,7 @@ async fn run_one(dir: &Path, command: &str, env: &[(&str, String)]) -> TaskResul
     shell.process_group(0);
     let mut output = match Output::attach(&mut shell) {
         Ok(output) => output,
-        Err(err) => return failed(format!("cannot capture the output: {err}")),
+        Err(err) => return failed(log, format!("cannot capture the output: {err}")),
     };
     let child = shell.spawn();
     // The command keeps copies of the pipe's write end: drop them, or the
@@ -297,7 +376,7 @@ async fn run_one(dir: &Path, command: &str, env: &[(&str, String)]) -> TaskResul
     drop(shell);
     let mut child = match child {
         Ok(child) => child,
-        Err(err) => return failed(format!("cannot start the command: {err}")),
+        Err(err) => return failed(log, format!("cannot start the command: {err}")),
     };
     let _group = child.id().map(ProcessGroup::new);
 
@@ -306,6 +385,9 @@ async fn run_one(dir: &Path, command: &str, env: &[(&str, String)]) -> TaskResul
     let mut captured = Vec::new();
     let mut truncated = false;
     let sink = |chunk: &[u8]| {
+        if let Some(log) = log.as_mut() {
+            log.write(chunk);
+        }
         let room = MAX_OUTPUT.saturating_sub(captured.len());
         if chunk.len() > room {
             truncated = true;
@@ -332,6 +414,7 @@ async fn run_one(dir: &Path, command: &str, env: &[(&str, String)]) -> TaskResul
         (Err(err), _) | (_, Err(err)) => Outcome::Error(format!("command failed: {err}")),
         (Ok(()), Ok(status)) => exit_outcome(status),
     };
+    finish_log(log, &outcome);
     (outcome, captured, truncated, start.elapsed())
 }
 
@@ -500,6 +583,8 @@ async fn forward_interrupts() {
 #[derive(Serialize)]
 struct RunJsonOutput<'a> {
     workspace: super::WorkspaceJson,
+    /// Folder of this run's logs, `null` when logs are disabled.
+    log_dir: Option<PathBuf>,
     results: Vec<ResultJson<'a>>,
     summary: SummaryJson,
     run: super::RunJson,
@@ -520,6 +605,8 @@ struct ResultJson<'a> {
     output: String,
     output_truncated: bool,
     elapsed_seconds: f64,
+    /// Log file with the full output.
+    log: Option<&'a Path>,
 }
 
 #[derive(Serialize)]
@@ -558,6 +645,7 @@ fn json_output<'a>(
             message: r.outcome.is_failure().then(|| r.outcome.reason()),
             output: String::from_utf8_lossy(&r.output).into_owned(),
             output_truncated: r.truncated,
+            log: r.log.as_deref(),
             elapsed_seconds: (r.elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
         })
         .collect();
@@ -569,6 +657,7 @@ fn json_output<'a>(
             not_cloned,
         },
         run: super::RunJson::new(report),
+        log_dir: None,
         workspace,
         results,
     }
@@ -610,7 +699,7 @@ mod tests {
         command: &str,
         options: engine::Options,
     ) -> Report<RepoResult> {
-        run_all(&entries(tmp, names), command, options, |_, _| {}).await
+        run_all(&entries(tmp, names), command, None, options, |_, _| {}).await
     }
 
     fn output(result: &RepoResult) -> String {
@@ -662,7 +751,14 @@ mod tests {
             path: tmp.path().join("local"),
             state: EntryState::LocalOnly,
         });
-        let report = run_all(&list, "echo ${GG_PROJECT_ID:-none}", PARALLEL, |_, _| {}).await;
+        let report = run_all(
+            &list,
+            "echo ${GG_PROJECT_ID:-none}",
+            None,
+            PARALLEL,
+            |_, _| {},
+        )
+        .await;
         let ran: Vec<_> = report
             .results
             .iter()
@@ -718,6 +814,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logs_keep_the_full_output() {
+        let tmp = TempDir::new().unwrap();
+        let logs = RunLogs::create(
+            &tmp.path().join("logs"),
+            5,
+            &"2026-12-18T10:00:00[UTC]".parse().unwrap(),
+        )
+        .unwrap();
+        let command = format!(
+            "echo first; head -c {} /dev/zero | tr '\\0' x; echo; echo last >&2; exit 3",
+            MAX_OUTPUT + 1000
+        );
+        let list = entries(&tmp.path().join("ws"), &["a"]);
+        let report = run_all(&list, &command, Some(&logs), PARALLEL, |_, _| {}).await;
+        let result = &report.results[0];
+        assert!(result.truncated, "memory copy is capped");
+        let log = result.log.as_ref().unwrap();
+        assert_eq!(log, &logs.dir().join("g/a.log"));
+        let content = std::fs::read_to_string(log).unwrap();
+        assert!(
+            content.starts_with("# command: echo first;"),
+            "{}",
+            &content[..200]
+        );
+        assert!(content.contains("# repository: g/a\n"));
+        assert!(content.contains("\nfirst\n"));
+        let end = &content[content.len() - 100..];
+        assert!(end.contains("\nlast\n# exit 3 after "), "{end}");
+        assert!(content.len() > MAX_OUTPUT + 1000, "the log is not capped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_log_gets_an_end_line() {
+        let tmp = TempDir::new().unwrap();
+        let logs = RunLogs::create(
+            &tmp.path().join("logs"),
+            5,
+            &"2026-12-18T10:00:00[UTC]".parse().unwrap(),
+        )
+        .unwrap();
+        let options = engine::Options {
+            timeout: Some(Duration::from_millis(300)),
+            ..PARALLEL
+        };
+        let list = entries(&tmp.path().join("ws"), &["a"]);
+        let report = run_all(
+            &list,
+            "echo before; sleep 5",
+            Some(&logs),
+            options,
+            |_, _| {},
+        )
+        .await;
+        let content = std::fs::read_to_string(report.results[0].log.as_ref().unwrap()).unwrap();
+        assert!(content.contains("before\n"), "{content}");
+        assert!(content.ends_with("# timed out after 300ms\n"), "{content}");
+    }
+
+    #[tokio::test]
     async fn output_is_capped() {
         let tmp = TempDir::new().unwrap();
         let command = format!("head -c {} /dev/zero | tr '\\0' x", MAX_OUTPUT + 1000);
@@ -759,6 +915,7 @@ mod tests {
                     output: b"hello\n".to_vec(),
                     truncated: false,
                     elapsed: Duration::from_millis(1500),
+                    log: Some(PathBuf::from("/logs/run/platform/a.log")),
                 },
                 RepoResult {
                     relative_path: "platform/b".into(),
@@ -767,6 +924,7 @@ mod tests {
                     output: vec![],
                     truncated: false,
                     elapsed: Duration::from_millis(10),
+                    log: None,
                 },
             ],
             not_run: 0,
@@ -779,9 +937,11 @@ mod tests {
             json["results"],
             serde_json::json!([
                 {"path": "a", "dir": "/ws/platform/a", "outcome": "ok", "exit_code": 0, "signal": null,
-                 "message": null, "output": "hello\n", "output_truncated": false, "elapsed_seconds": 1.5},
+                 "message": null, "output": "hello\n", "output_truncated": false, "elapsed_seconds": 1.5,
+                 "log": "/logs/run/platform/a.log"},
                 {"path": "b", "dir": "/ws/platform/b", "outcome": "failed", "exit_code": 2, "signal": null,
-                 "message": "exit 2", "output": "", "output_truncated": false, "elapsed_seconds": 0.01}
+                 "message": "exit 2", "output": "", "output_truncated": false, "elapsed_seconds": 0.01,
+                 "log": null}
             ])
         );
         assert_eq!(

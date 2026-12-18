@@ -23,6 +23,7 @@ futures-util = "0.3.34"
 gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "attributes"] }
 globset = "0.4"
 humantime-serde = "1.1.1"
+jiff = "1.1"
 keyring = "4.2.0"
 ratatui = "0.30.2"
 regex = "1"

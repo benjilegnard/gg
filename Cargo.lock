@@ -1305,6 +1305,7 @@ dependencies = [
  "gix",
  "globset",
  "humantime-serde",
+ "jiff",
  "keyring",
  "libc",
  "ratatui",
