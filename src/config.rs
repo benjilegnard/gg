@@ -10,6 +10,7 @@
 //! root: it must set `root`.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -17,7 +18,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::git;
+use crate::{cli::Filters, git};
 
 /// Workspace config file names, by priority (when both exist in the same folder).
 pub const WORKSPACE_FILE_NAMES: [&str; 2] = ["gg.toml", ".gg.toml"];
@@ -71,6 +72,71 @@ pub struct Config {
     pub clone: CloneConfig,
     #[serde(default)]
     pub run: RunConfig,
+    /// Named filter sets, selected with `--set NAME`.
+    #[serde(default)]
+    pub sets: BTreeMap<String, FilterSet>,
+}
+
+/// A named filter set (`[sets.<name>]`): the same filters as the command
+/// line flags. Repeatable flags take one string or a list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterSet {
+    #[serde(default)]
+    pub filter: OneOrMany,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub topic: OneOrMany,
+    #[serde(default)]
+    pub not_cloned: bool,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub behind: bool,
+    pub on_branch: Option<String>,
+    #[serde(default)]
+    pub has_file: OneOrMany,
+    #[serde(default)]
+    pub contains: OneOrMany,
+}
+
+/// `"a"` or `["a", "b"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "OneOrManyRepr")]
+pub struct OneOrMany(pub Vec<String>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrManyRepr {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl From<OneOrManyRepr> for OneOrMany {
+    fn from(repr: OneOrManyRepr) -> Self {
+        match repr {
+            OneOrManyRepr::One(value) => OneOrMany(vec![value]),
+            OneOrManyRepr::Many(values) => OneOrMany(values),
+        }
+    }
+}
+
+impl FilterSet {
+    /// As if given on the command line.
+    pub fn to_filters(&self) -> Filters {
+        Filters {
+            path_globs: self.filter.0.clone(),
+            name: self.name.clone(),
+            topics: self.topic.0.clone(),
+            not_cloned: self.not_cloned,
+            dirty: self.dirty,
+            behind: self.behind,
+            on_branch: self.on_branch.clone(),
+            has_files: self.has_file.0.clone(),
+            contains: self.contains.0.clone(),
+            sets: Vec::new(),
+        }
+    }
 }
 
 /// Parallel execution settings, shared by commands working on many repositories.
@@ -400,6 +466,31 @@ mod tests {
         let err = parse(&content).unwrap_err();
         assert!(matches!(err, ConfigError::Invalid { .. }), "{err}");
         assert!(err.to_string().contains("clone.filter"), "{err}");
+    }
+
+    #[test]
+    fn filter_sets() {
+        let content = format!(
+            "{VALID}\n[sets.frontend]\nfilter = \"frontend/**\"\nhas_file = \"package.json\"\n\
+             [sets.jvm]\ntopic = [\"java\", \"kotlin\"]\ndirty = true\non_branch = \"main\"\n"
+        );
+        let config = parse(&content).unwrap();
+        assert_eq!(config.sets.len(), 2);
+        let frontend = config.sets["frontend"].to_filters();
+        assert_eq!(frontend.path_globs, ["frontend/**"]);
+        assert_eq!(frontend.has_files, ["package.json"]);
+        let jvm = config.sets["jvm"].to_filters();
+        assert_eq!(jvm.topics, ["java", "kotlin"]);
+        assert!(jvm.dirty);
+        assert_eq!(jvm.on_branch.as_deref(), Some("main"));
+        assert!(parse(VALID).unwrap().sets.is_empty());
+
+        // Typo in a key: refused, not ignored.
+        let content = format!("{VALID}\n[sets.x]\nhas-file = \"pom.xml\"\n");
+        let err = parse(&content).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
+        let source = std::error::Error::source(&err).unwrap().to_string();
+        assert!(source.contains("has-file"), "{source}");
     }
 
     #[test]

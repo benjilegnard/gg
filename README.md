@@ -56,6 +56,7 @@ Every command accepts filters:
 - `--has-file`: a tracked file, path from the repository root (`package.json`), a folder (`.github/workflows`), or a glob where `*` stays in one folder and `**` crosses them (`"**/*.csproj"`). Untracked and ignored files (`node_modules`) are not considered.
 - `--contains`: an extended regex (`git grep -E`) searched in the tracked text files of the working tree (binary files skipped), e.g. `--contains 'log4j-core.*2\.1[0-6]'`. Content filters run last, on the repositories left by the other filters.
 - `--not-cloned`: GitLab projects without a local folder (e.g. `gg status --not-cloned`, `gg checkout --not-cloned --topic java`).
+- `--set NAME` applies a named set from the config (`[sets.NAME]`, see Configuration). It narrows the selection like any other flag: `--set jvm --dirty` keeps the dirty repositories of the set, and `--set a --set b` must match both.
 - A repeated flag means "any of them" (`--topic java --topic go`); different flags must all match (`--filter backend --topic go`, `--dirty --behind`).
 
 In the TUI, multi-select repos with `space` and apply an action to the selection.
@@ -154,10 +155,15 @@ max_age = "24h"
 jobs = 8 # repos processed at once (--jobs), keep it under sshd MaxStartups (10 by default)
 timeout = "10m" # per-repo timeout, "0s" for none
 
-# named filter sets: gg run --set frontend
+# named filter sets: gg status --set frontend
+# keys: filter, name, topic, not_cloned, dirty, behind, on_branch, has_file, contains
+# (same meaning as the flags; filter / topic / has_file / contains take a string or a list)
 [sets.frontend]
 filter = "frontend/**"
 has_file = "package.json"
+
+[sets.jvm]
+topic = ["java", "kotlin"]
 
 [hooks]
 post_clone = "npm ci"

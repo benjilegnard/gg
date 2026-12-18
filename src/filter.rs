@@ -23,13 +23,14 @@
 //! Values of one flag are alternatives (any matches); different flags must all
 //! match.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
 use crate::{
     cli::Filters,
+    config::FilterSet,
     git::{self, RepoStatus},
     gitlab::Project,
     local::{self, StateSlot},
@@ -52,22 +53,31 @@ pub enum FilterError {
     },
     #[error("invalid --name regex")]
     Regex(#[from] regex::Error),
-    #[error("`--{0}` is not implemented yet")]
-    NotImplemented(&'static str),
+    #[error("unknown filter set {name:?} (defined: {known})")]
+    UnknownSet { name: String, known: String },
+    #[error("filter set {name:?}")]
+    InSet {
+        name: String,
+        #[source]
+        source: Box<FilterError>,
+    },
 }
 
+/// Filters from the command line and from the named sets (`--set`). Each
+/// source adds a group per kind; every group must match (sets narrow the
+/// selection, like any other flag).
 #[derive(Debug, Default)]
 pub struct Filter {
-    globs: Option<GlobSet>,
-    name: Option<Regex>,
+    globs: Vec<GlobSet>,
+    names: Vec<Regex>,
     /// Lowercase.
-    topics: Vec<String>,
+    topics: Vec<Vec<String>>,
     not_cloned: bool,
     dirty: bool,
     behind: bool,
-    on_branch: Option<String>,
-    has_files: Option<FileMatcher>,
-    contains: Vec<String>,
+    on_branches: Vec<String>,
+    has_files: Vec<FileMatcher>,
+    contains: Vec<Vec<String>>,
 }
 
 /// `--has-file` values: plain paths (a file, or a folder: anything below it)
@@ -125,45 +135,76 @@ impl FileMatcher {
 }
 
 impl Filter {
+    /// Filter from the command line flags only (`--set` needs the config, see
+    /// [`Filter::with_sets`]).
+    #[cfg(test)]
     pub fn new(filters: &Filters) -> Result<Filter, FilterError> {
-        let not_implemented = [("set", filters.set.is_some())];
-        if let Some((flag, _)) = not_implemented.into_iter().find(|(_, used)| *used) {
-            return Err(FilterError::NotImplemented(flag));
-        }
+        Filter::with_sets(filters, &BTreeMap::new())
+    }
 
-        let globs = if filters.path_globs.is_empty() {
-            None
-        } else {
+    /// Filter from the command line flags and the named sets they select.
+    pub fn with_sets(
+        filters: &Filters,
+        sets: &BTreeMap<String, FilterSet>,
+    ) -> Result<Filter, FilterError> {
+        let mut filter = Filter::default();
+        filter.add(filters)?;
+        for name in &filters.sets {
+            let set = sets.get(name).ok_or_else(|| FilterError::UnknownSet {
+                name: name.clone(),
+                known: if sets.is_empty() {
+                    "none, add [sets.<name>] to the config".to_string()
+                } else {
+                    sets.keys().cloned().collect::<Vec<_>>().join(", ")
+                },
+            })?;
+            filter
+                .add(&set.to_filters())
+                .map_err(|source| FilterError::InSet {
+                    name: name.clone(),
+                    source: Box::new(source),
+                })?;
+        }
+        Ok(filter)
+    }
+
+    /// Add the groups of one source.
+    fn add(&mut self, filters: &Filters) -> Result<(), FilterError> {
+        if !filters.path_globs.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in &filters.path_globs {
                 set.add(glob(pattern)?);
             }
-            Some(set.build().map_err(|source| FilterError::Glob {
-                pattern: filters.path_globs.join(" "),
-                source,
-            })?)
-        };
-        Ok(Filter {
-            globs,
-            name: filters.name.as_deref().map(Regex::new).transpose()?,
-            topics: filters.topics.iter().map(|t| t.to_lowercase()).collect(),
-            not_cloned: filters.not_cloned,
-            dirty: filters.dirty,
-            behind: filters.behind,
-            on_branch: filters.on_branch.clone(),
-            has_files: if filters.has_files.is_empty() {
-                None
-            } else {
-                Some(FileMatcher::new(&filters.has_files)?)
-            },
-            contains: filters.contains.clone(),
-        })
+            self.globs
+                .push(set.build().map_err(|source| FilterError::Glob {
+                    pattern: filters.path_globs.join(" "),
+                    source,
+                })?);
+        }
+        if let Some(name) = &filters.name {
+            self.names.push(Regex::new(name)?);
+        }
+        if !filters.topics.is_empty() {
+            self.topics
+                .push(filters.topics.iter().map(|t| t.to_lowercase()).collect());
+        }
+        self.not_cloned |= filters.not_cloned;
+        self.dirty |= filters.dirty;
+        self.behind |= filters.behind;
+        self.on_branches.extend(filters.on_branch.clone());
+        if !filters.has_files.is_empty() {
+            self.has_files.push(FileMatcher::new(&filters.has_files)?);
+        }
+        if !filters.contains.is_empty() {
+            self.contains.push(filters.contains.clone());
+        }
+        Ok(())
     }
 
     /// No filter flag given.
     pub fn is_empty(&self) -> bool {
-        self.globs.is_none()
-            && self.name.is_none()
+        self.globs.is_empty()
+            && self.names.is_empty()
             && self.topics.is_empty()
             && !self.not_cloned
             && !self.needs_local_state()
@@ -173,7 +214,7 @@ impl Filter {
     /// Content filters: check them with [`Filter::matches_content`] on the
     /// entries left after the other filters.
     pub fn needs_content(&self) -> bool {
-        self.has_files.is_some() || !self.contains.is_empty()
+        !self.has_files.is_empty() || !self.contains.is_empty()
     }
 
     /// Filters needing the repository on disk.
@@ -183,7 +224,7 @@ impl Filter {
 
     /// Content filters on the repository at `repo`. The error is a message.
     pub async fn matches_content(&self, repo: &Path) -> Result<bool, String> {
-        if let Some(files) = &self.has_files {
+        for files in &self.has_files {
             let files = files.clone();
             let found = local::has_file(repo, move |path| files.matches(path))
                 .await
@@ -192,10 +233,13 @@ impl Filter {
                 return Ok(false);
             }
         }
-        if !self.contains.is_empty() {
-            return git::grep_quiet(repo, &self.contains)
+        for patterns in &self.contains {
+            let found = git::grep_quiet(repo, patterns)
                 .await
-                .map_err(|err| format!("{err:#}"));
+                .map_err(|err| format!("{err:#}"))?;
+            if !found {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -203,7 +247,7 @@ impl Filter {
     /// Some filters need the local git state: read it for the entries kept by
     /// [`Filter::apply`], then call [`Filter::apply_states`].
     pub fn needs_local_state(&self) -> bool {
-        self.dirty || self.behind || self.on_branch.is_some()
+        self.dirty || self.behind || !self.on_branches.is_empty()
     }
 
     /// Git state filters.
@@ -214,8 +258,10 @@ impl Filter {
         if self.behind && !status.ahead_behind.is_some_and(|(_, behind)| behind > 0) {
             return false;
         }
-        if let Some(branch) = &self.on_branch
-            && status.branch.as_ref() != Some(branch)
+        if self
+            .on_branches
+            .iter()
+            .any(|branch| status.branch.as_ref() != Some(branch))
         {
             return false;
         }
@@ -248,7 +294,7 @@ impl Filter {
     /// `path`: relative to the root group folder (`backend/api-gateway`).
     /// `project`: `None` for local-only folders.
     pub fn matches(&self, path: &str, project: Option<&Project>) -> bool {
-        if let Some(globs) = &self.globs {
+        for globs in &self.globs {
             // The path itself or one of its groups.
             let mut prefixes = path
                 .match_indices('/')
@@ -258,7 +304,7 @@ impl Filter {
                 return false;
             }
         }
-        if let Some(name) = &self.name {
+        for name in &self.names {
             let folder = path.rsplit('/').next().unwrap_or(path);
             let found = match project {
                 Some(p) => name.is_match(&p.name) || name.is_match(&p.path),
@@ -268,14 +314,14 @@ impl Filter {
                 return false;
             }
         }
-        if !self.topics.is_empty() {
+        for topics in &self.topics {
             let Some(project) = project else {
                 return false;
             };
             let found = project
                 .topics
                 .iter()
-                .any(|topic| self.topics.contains(&topic.to_lowercase()));
+                .any(|topic| topics.contains(&topic.to_lowercase()));
             if !found {
                 return false;
             }
@@ -489,12 +535,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FilterError::Regex(_)));
         let err = Filter::new(&Filters {
-            set: Some("frontend".into()),
-            ..filters()
-        })
-        .unwrap_err();
-        assert_eq!(err.to_string(), "`--set` is not implemented yet");
-        let err = Filter::new(&Filters {
             has_files: vec!["src/[x".into()],
             ..filters()
         })
@@ -525,6 +565,111 @@ mod tests {
             ahead_behind: ab,
             changes,
         }
+    }
+
+    fn sets(entries: &[(&str, FilterSet)]) -> BTreeMap<String, FilterSet> {
+        entries
+            .iter()
+            .map(|(name, set)| (name.to_string(), set.clone()))
+            .collect()
+    }
+
+    fn with_sets(cli: Filters, names: &[&str], defined: &BTreeMap<String, FilterSet>) -> Filter {
+        let cli = Filters {
+            sets: names.iter().map(|n| n.to_string()).collect(),
+            ..cli
+        };
+        Filter::with_sets(&cli, defined).unwrap()
+    }
+
+    #[test]
+    fn named_sets_combine_with_flags() {
+        use crate::config::OneOrMany;
+        let defined = sets(&[
+            (
+                "backend",
+                FilterSet {
+                    filter: OneOrMany(vec!["backend".into()]),
+                    ..FilterSet::default()
+                },
+            ),
+            (
+                "jvm",
+                FilterSet {
+                    topic: OneOrMany(vec!["java".into(), "kotlin".into()]),
+                    ..FilterSet::default()
+                },
+            ),
+        ]);
+        let java = project("g/backend/a", "a", &["java"]);
+        let go = project("g/backend/b", "b", &["go"]);
+        let web_java = project("g/web/c", "c", &["java"]);
+
+        let backend = with_sets(filters(), &["backend"], &defined);
+        assert!(!backend.is_empty());
+        assert!(backend.matches("backend/a", Some(&java)));
+        assert!(!backend.matches("web/c", Some(&web_java)));
+
+        // Set and flag: both must match (the flag does not widen the set).
+        let backend_go = with_sets(
+            Filters {
+                topics: vec!["go".into()],
+                ..filters()
+            },
+            &["backend"],
+            &defined,
+        );
+        assert!(backend_go.matches("backend/b", Some(&go)));
+        assert!(!backend_go.matches("backend/a", Some(&java)));
+
+        // Two sets: all must match. Same kind in a set and a flag: both too.
+        let both = with_sets(filters(), &["backend", "jvm"], &defined);
+        assert!(both.matches("backend/a", Some(&java)));
+        assert!(!both.matches("backend/b", Some(&go)));
+        assert!(!both.matches("web/c", Some(&web_java)));
+        let jvm_and_go = with_sets(
+            Filters {
+                topics: vec!["go".into()],
+                ..filters()
+            },
+            &["jvm"],
+            &defined,
+        );
+        assert!(!jvm_and_go.matches("backend/a", Some(&java)));
+        assert!(!jvm_and_go.matches("backend/b", Some(&go)));
+    }
+
+    #[test]
+    fn set_errors() {
+        let cli = Filters {
+            sets: vec!["nope".into()],
+            ..filters()
+        };
+        let err = Filter::with_sets(&cli, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("none, add [sets.<name>]"), "{err}");
+        let defined = sets(&[
+            ("a", FilterSet::default()),
+            (
+                "bad",
+                FilterSet {
+                    name: Some("(".into()),
+                    ..FilterSet::default()
+                },
+            ),
+        ]);
+        let err = Filter::with_sets(&cli, &defined).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unknown filter set \"nope\" (defined: a, bad)"
+        );
+        let cli = Filters {
+            sets: vec!["bad".into()],
+            ..filters()
+        };
+        let err = Filter::with_sets(&cli, &defined).unwrap_err();
+        assert_eq!(err.to_string(), "filter set \"bad\"");
+        let source = std::error::Error::source(&err).unwrap().to_string();
+        assert_eq!(source, "invalid --name regex");
     }
 
     #[test]

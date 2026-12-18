@@ -95,9 +95,9 @@ pub struct Filters {
     #[arg(long = "contains", global = true, value_name = "PATTERN")]
     pub contains: Vec<String>,
 
-    /// Named filter set from config
-    #[arg(long, global = true, value_name = "NAME")]
-    pub set: Option<String>,
+    /// Named filter set from the config ([sets.<name>]), repeatable: combined with the other filters, all must match
+    #[arg(long = "set", global = true, value_name = "NAME")]
+    pub sets: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]

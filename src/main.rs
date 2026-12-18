@@ -46,7 +46,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     logging::init(cli.global.verbose);
 
     let loaded = config::load(cli.global.config.as_deref())?;
-    let filter = filter::Filter::new(&cli.filters)?;
+    let filter = filter::Filter::with_sets(&cli.filters, &loaded.config.sets)?;
     let refresh = cli.global.refresh;
     let run_args = commands::RunArgs {
         refresh,

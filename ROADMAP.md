@@ -31,7 +31,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done
 - [x] Filters: group path glob, name regex, gitlab topics (`src/filter.rs`, applied in `open_workspace` for every command)
 - [x] Git state filters: `--dirty`, `--behind`, `--not-cloned`, `--on-branch` (local state read only when needed, reused by `gg status`; local-only repos included)
 - [x] Content filters: `--has-file`, `--contains` (tracked files from the index / `git grep -q -I -E`, checked last)
-- [ ] Named filter sets in config (`--set`)
+- [x] Named filter sets in config (`--set`) (`[sets.<name>]` with the flag names as keys; combined with flags and other sets, all must match)
 - [ ] `--output json` on all commands
 
 ## 3. Run
