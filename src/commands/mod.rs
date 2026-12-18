@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod checkout;
 pub mod pull;
+pub mod run;
 pub mod status;
 
 use std::{path::PathBuf, process::ExitCode, time::Duration};

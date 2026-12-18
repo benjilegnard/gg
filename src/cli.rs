@@ -129,9 +129,12 @@ pub enum Command {
     Status,
     /// Run a command in every repository
     Run {
-        /// Shell command to run
+        /// Shell command to run in each repository (sh -c), with GG_REPO_PATH, GG_REPO_DIR, GG_PROJECT_* variables
         #[arg(short, long)]
         command: String,
+        /// Only print the output of the repositories where the command failed
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Branch, change, commit, push and open MRs across many repositories
     Change,
@@ -258,7 +261,9 @@ mod tests {
     fn run_requires_command() {
         assert!(Cli::try_parse_from(["gg", "run"]).is_err());
         let cli = parse(&["run", "--command", "ls"]);
-        assert!(matches!(cli.command, Some(Command::Run { command }) if command == "ls"));
+        assert!(
+            matches!(cli.command, Some(Command::Run { command, quiet: false }) if command == "ls")
+        );
     }
 
     #[test]

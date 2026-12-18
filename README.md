@@ -16,7 +16,7 @@ gg checkout           # initial recursive clone of the root group (--depth N, --
 gg sync               # synchronize gitlab groups with folder hierarchy (new / moved / renamed / deleted repos)
 gg pull               # fetch and fast-forward the checked out branch (skips dirty / diverged repos)
 gg status             # compact table: branch, behind/ahead, changed files, last commit (pipeline later)
-gg run --command=""   # run a process in every repo
+gg run -c "<cmd>"     # run a shell command in every repo (-q: only show failures)
 gg change ...         # branch → change → commit → push → open MR, across many repos
 gg mr                 # track / rebase / merge / close MRs of a change campaign
 gg grep <pattern>     # search across all repos, grouped by repo
@@ -35,6 +35,19 @@ gg auth login         # store the gitlab token in the system keyring (also: logo
 - Last run results are persisted: `gg run --only-failed` to retry
 - Per-repo logs, `--output json` (`-o json`) for scripting: one JSON document on stdout (warnings stay on stderr, same exit codes), e.g. `gg status -o json | jq -r '.repositories[] | select(.local.behind > 0) | .dir'`
 - `-v` / `-vv` / `-vvv` for more details on stderr, or `GG_LOG=<filter>` (e.g. `GG_LOG=gg::gitlab=debug`)
+
+### Running commands
+
+```bash
+gg run -c "git status --short"                   # every cloned repo
+gg run --has-file package.json -q -c "npm ci"     # only show the failures
+gg run --dirty -o json -c "git diff --stat"       # output per repo in JSON
+```
+
+- The command runs with `sh -c` in each repository folder (not your login shell: no aliases), in parallel (`--jobs`), with stdin closed.
+- Variables: `GG_REPO_PATH`, `GG_REPO_DIR`, and for GitLab projects `GG_PROJECT_ID`, `GG_PROJECT_NAME`, `GG_PROJECT_PATH`, `GG_DEFAULT_BRANCH`, `GG_WEB_URL`.
+- stdout and stderr are captured together and printed as one block per repository when it finishes (up to 1 MiB per repository). A non-zero exit code counts as a failure.
+- The per-repo timeout (`[run] timeout`) kills the whole process tree of the command. Ctrl-C is passed to the running commands, then the summary is printed.
 
 ### Filtering & targeting
 

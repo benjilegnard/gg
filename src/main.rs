@@ -73,6 +73,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             commands::checkout::run(&loaded, run_args, checkout).await
         }
         Command::Pull => commands::pull::run(&loaded, run_args).await,
+        Command::Run { command, quiet } => {
+            commands::run::run(
+                &loaded,
+                run_args,
+                commands::run::RunCommandArgs { command, quiet },
+            )
+            .await
+        }
         command => bail!("`{}` is not implemented yet", command.name()),
     }
 }
